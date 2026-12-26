@@ -1,13 +1,13 @@
 module github.com/codentient/teams-a2a
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/a2aproject/a2a-go/v2 v2.9.0
-	github.com/alicebob/miniredis/v2 v2.40.0
-	github.com/golang-jwt/jwt/v5 v5.3.1
+	github.com/alicebob/miniredis/v2 v2.41.0
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/prometheus/client_golang v1.25.0
-	github.com/redis/go-redis/v9 v9.23.0
+	github.com/redis/go-redis/v9 v9.24.1
 	golang.org/x/time v0.16.0
 	sigs.k8s.io/yaml v1.6.0
 )
@@ -25,7 +25,7 @@ require (
 	go.uber.org/atomic v1.12.0 // indirect
 	go.yaml.in/yaml/v2 v2.4.4 // indirect
 	golang.org/x/mod v0.42.0 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
