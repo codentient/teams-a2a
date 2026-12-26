@@ -1,5 +1,8 @@
 # teams-a2a-gateway
 
+[![CI / code quality](https://github.com/codentient/teams-a2a/actions/workflows/ci.yaml/badge.svg)](https://github.com/codentient/teams-a2a/actions/workflows/ci.yaml)
+[![Go coverage](./.github/coverage.svg)](./.github/go-test-report.md)
+
 A secure, fast gateway that puts **any A2A agent into Microsoft Teams** through Azure Bot Service.
 It is built and tested against **kagent 1.0** (A2A protocol v1.0, human-in-the-loop extension).
 It also works with any other A2A v1.0 or v0.3 agent.
