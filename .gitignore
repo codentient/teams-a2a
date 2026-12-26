@@ -2,3 +2,4 @@
 *.zip
 *.pem
 .env
+.github/test-results/

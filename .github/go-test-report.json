@@ -1,0 +1,116 @@
+{
+  "schema_version": "1.0",
+  "tests": {
+    "total": 93,
+    "passed": 93,
+    "failed": 0,
+    "skipped": 0
+  },
+  "coverage": {
+    "covered_statements": 1496,
+    "total_statements": 2586,
+    "percentage": 57.85,
+    "threshold": 0
+  },
+  "packages": [
+    {
+      "name": "cmd/demo-agent",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "cmd/teams-a2a-gateway",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "cmd/teams-sim",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "internal/agent",
+      "status": "pass",
+      "tests": 4,
+      "failed": 0,
+      "coverage": 63.59
+    },
+    {
+      "name": "internal/bridge",
+      "status": "pass",
+      "tests": 24,
+      "failed": 0,
+      "coverage": 68.84
+    },
+    {
+      "name": "internal/config",
+      "status": "pass",
+      "tests": 13,
+      "failed": 0,
+      "coverage": 86.72
+    },
+    {
+      "name": "internal/gateway",
+      "status": "pass",
+      "tests": 29,
+      "failed": 0,
+      "coverage": 84.5
+    },
+    {
+      "name": "internal/httpx",
+      "status": "pass",
+      "tests": 1,
+      "failed": 0,
+      "coverage": 100
+    },
+    {
+      "name": "internal/identity",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "internal/metrics",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "internal/store",
+      "status": "pass",
+      "tests": 2,
+      "failed": 0,
+      "coverage": 76
+    },
+    {
+      "name": "internal/teams",
+      "status": "pass",
+      "tests": 20,
+      "failed": 0,
+      "coverage": 56.08
+    },
+    {
+      "name": "internal/testagent",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    },
+    {
+      "name": "internal/testbot",
+      "status": "no_tests",
+      "tests": 0,
+      "failed": 0,
+      "coverage": 0
+    }
+  ],
+  "failures": null
+}
