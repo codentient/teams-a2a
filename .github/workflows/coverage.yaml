@@ -1,0 +1,41 @@
+name: coverage
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: coverage-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  report:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: coretest
+          POSTGRES_PASSWORD: coretest
+          POSTGRES_DB: coretest
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U coretest -d coretest"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      CORE_TEST_PG_DSN: postgres://coretest:coretest@localhost:5432/coretest?sslmode=disable
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with: {go-version-file: go.mod}
+      - uses: soulteary/go-test-report-action@bf04b539f7bf2a6f67d602da4259904b3dcdeba1
+        with:
+          version: v1.1.2
+          race: "true"
+          test_args: "-p 1"
+          commit: "true"
+          commit_message: "chore: update Go test report [skip ci]"
