@@ -128,8 +128,8 @@ doesn't verify the token. So the gateway offers three postures:
 `bridge` knows nothing about Teams. A channel adapter has three jobs:
 
 1. Authenticate inbound traffic and resolve an `identity.User`.
-2. Build a `bridge.Turn` with a session key.
-3. Implement `bridge.Sink`: `Progress`, `Partial`, `Final`, `Notice`, `Prompt`, `Retire`.
+2. Build a `domain.Turn` with a session key.
+3. Implement `domain.Sink`: `Progress`, `Partial`, `Final`, `Notice`, `Prompt`, `Retire`.
 
 Candidate channels:
 

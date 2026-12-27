@@ -9,11 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
-	"time"
 
+	"github.com/codentient/teams-a2a/internal/app"
 	"github.com/codentient/teams-a2a/internal/config"
-	"github.com/codentient/teams-a2a/internal/gateway"
-	"github.com/codentient/teams-a2a/internal/store"
 	"github.com/codentient/teams-a2a/internal/testbot"
 )
 
@@ -32,14 +30,15 @@ teams:
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := gateway.New(cfg, gateway.Deps{
-		Store:      store.NewMemory(time.Hour, 10),
+	application, err := app.New(cfg, app.Options{
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		HTTPClient: http.DefaultClient,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = application.Close() })
+	srv := application.Server
 	if err := srv.Warmup(context.Background()); err != nil {
 		t.Fatal(err)
 	}

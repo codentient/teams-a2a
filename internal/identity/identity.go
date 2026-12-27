@@ -1,39 +1,26 @@
 // Package identity describes the end user on whose behalf the gateway calls an agent.
 package identity
 
-import "context"
-
-// User is the channel user behind a turn. Every field comes from a validated channel
-// request (for Teams: a Bot Connector activity whose token was verified).
+// User is the channel-neutral principal behind a turn. ID, Name, and TenantID are
+// stable principal fields; Attributes carries adapter-specific identity values.
 type User struct {
-	// ID is the stable directory identity (Entra object id for Teams).
-	ID string
-	// ChannelUserID is the channel-specific id (Teams "29:..." id).
-	ChannelUserID string
-	Name          string
-	TenantID      string
+	ID         string
+	Name       string
+	TenantID   string
+	Attributes map[string]string
 }
 
-// Field returns a named attribute, used for identity headers and JWT subjects.
+// Field returns a named identity attribute. The standard fields are available as
+// id, name, and tenantId; all other names are looked up in Attributes.
 func (u User) Field(name string) string {
 	switch name {
-	case "aadObjectId":
+	case "id":
 		return u.ID
-	case "teamsUserId":
-		return u.ChannelUserID
-	case "userName":
+	case "name":
 		return u.Name
 	case "tenantId":
 		return u.TenantID
+	default:
+		return u.Attributes[name]
 	}
-	return ""
-}
-
-type ctxKey struct{}
-
-func With(ctx context.Context, u User) context.Context { return context.WithValue(ctx, ctxKey{}, u) }
-
-func From(ctx context.Context) (User, bool) {
-	u, ok := ctx.Value(ctxKey{}).(User)
-	return u, ok
 }

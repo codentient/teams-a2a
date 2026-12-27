@@ -1,19 +1,32 @@
-package store
+package store_test
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/alicebob/miniredis/v2"
-	"github.com/redis/go-redis/v9"
+	"github.com/codentient/teams-a2a/internal/domain"
+	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/store/memory"
+	redisadapter "github.com/codentient/teams-a2a/internal/store/redis"
+	goredis "github.com/redis/go-redis/v9"
 )
 
-func stores(t *testing.T) map[string]Store {
+type adapter interface {
+	store.SessionRepository
+	store.TurnLock
+	store.DeliveryDedupe
+	store.HealthChecker
+	store.Closer
+}
+
+func stores(t *testing.T) map[string]adapter {
 	mr := miniredis.RunT(t)
-	return map[string]Store{
-		"memory": NewMemory(time.Hour, 2),
-		"redis":  NewRedisFromClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "t:", time.Hour),
+	return map[string]adapter{
+		"memory": memory.NewMemory(time.Hour, 2),
+		"redis":  redisadapter.NewRedisFromClient(goredis.NewClient(&goredis.Options{Addr: mr.Addr()}), "t:", time.Hour),
 	}
 }
 
@@ -26,7 +39,7 @@ func TestStoreContract(t *testing.T) {
 			if got, err := s.GetSession(ctx, "k"); err != nil || got != nil {
 				t.Fatalf("missing session: %v %v", got, err)
 			}
-			in := &Session{ContextID: "ctx-1", Pending: &Pending{Kind: PendingAskUser, Nonce: "n", Questions: []Question{{Text: "q?"}}}}
+			in := &domain.Session{ContextID: "ctx-1", Pending: &domain.Pending{Kind: domain.PendingAskUser, Nonce: "n", Questions: []domain.Question{{Text: "q?"}}}}
 			if err := s.PutSession(ctx, "k", in); err != nil {
 				t.Fatal(err)
 			}
@@ -69,12 +82,50 @@ func TestStoreContract(t *testing.T) {
 	}
 }
 
+func TestSessionRevisionConflict(t *testing.T) {
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			defer s.Close()
+
+			initial := &domain.Session{ContextID: "initial"}
+			if err := s.PutSession(ctx, "revision", initial); err != nil {
+				t.Fatal(err)
+			}
+			current, err := s.GetSession(ctx, "revision")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if current.Revision != 1 {
+				t.Fatalf("new session revision = %d, want 1", current.Revision)
+			}
+
+			newer := &domain.Session{ContextID: "newer", Revision: current.Revision}
+			if err := s.PutSession(ctx, "revision", newer); err != nil {
+				t.Fatal(err)
+			}
+
+			stale := &domain.Session{ContextID: "stale", Revision: current.Revision}
+			if err := s.PutSession(ctx, "revision", stale); !errors.Is(err, store.ErrSessionConflict) {
+				t.Fatalf("stale write error = %v, want ErrSessionConflict", err)
+			}
+			got, err := s.GetSession(ctx, "revision")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.ContextID != "newer" || got.Revision != current.Revision+1 {
+				t.Fatalf("stale write changed stored session: %+v", got)
+			}
+		})
+	}
+}
+
 func TestMemoryBoundsSessions(t *testing.T) {
-	m := NewMemory(time.Hour, 2)
+	m := memory.NewMemory(time.Hour, 2)
 	defer m.Close()
 	ctx := context.Background()
 	for _, k := range []string{"a", "b", "c"} {
-		_ = m.PutSession(ctx, k, &Session{ContextID: k})
+		_ = m.PutSession(ctx, k, &domain.Session{ContextID: k})
 		time.Sleep(time.Millisecond)
 	}
 	if got, _ := m.GetSession(ctx, "a"); got != nil {

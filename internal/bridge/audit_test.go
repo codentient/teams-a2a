@@ -3,14 +3,14 @@ package bridge
 import (
 	"bytes"
 	"context"
-	"github.com/codentient/teams-a2a/internal/identity"
 	"log/slog"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
-	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/domain"
+	"github.com/codentient/teams-a2a/internal/identity"
 )
 
 type logBuf struct {
@@ -38,13 +38,13 @@ func TestDecisionsAreAudited(t *testing.T) {
 		want []string
 	}{
 		"card approval": {func(b *Bridge, sink *fakeSink) {
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: aliceUser, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: aliceUser, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
 		}, []string{"event=tool_approval", "decision=approved", "user=alice", "task=t1", "tools=delete_namespace"}},
 		"typed rejection": {func(b *Bridge, sink *fakeSink) {
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: aliceUser, Text: "reject"}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: aliceUser, Text: "reject"}, sink)
 		}, []string{"event=tool_approval", "decision=rejected", "user=alice"}},
 		"new conversation": {func(b *Bridge, sink *fakeSink) {
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: aliceUser, Text: "/new"}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: aliceUser, Text: "/new"}, sink)
 		}, []string{"event=new_conversation", "user=alice"}},
 	}
 	for name, tc := range cases {
@@ -75,12 +75,19 @@ func TestExpiryAndCancelAreAudited(t *testing.T) {
 		o.Now = clk.Now
 	})
 	clk.add(31 * time.Minute)
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: aliceUser, Text: "hello?"}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: aliceUser, Text: "hello?"}, sink)
 	if l := logs.auditLines(); len(l) != 1 || !strings.Contains(l[0], "decision=expired") {
 		t.Fatalf("expiry not audited: %q", l)
 	}
-	_ = b.o.Store.PutSession(context.Background(), "s", &store.Session{RunningTaskID: "t9", RunningBy: "alice", RunningByName: "Alice"})
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: aliceUser, Text: "/cancel"}, sink)
+	sess, err := b.o.Sessions.GetSession(context.Background(), "s")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.RunningTaskID, sess.RunningBy, sess.RunningByName = "t9", "alice", "Alice"
+	if err := b.o.Sessions.PutSession(context.Background(), "s", sess); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: aliceUser, Text: "/cancel"}, sink)
 	if l := logs.auditLines(); len(l) != 2 || !strings.Contains(l[1], "event=cancel") || !strings.Contains(l[1], "task=t9") {
 		t.Fatalf("cancel not audited: %q", l)
 	}

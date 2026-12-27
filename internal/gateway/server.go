@@ -1,5 +1,5 @@
-// Package gateway exposes the Bot Service messaging endpoint and wires each configured
-// route (one Teams bot -> one A2A agent) to the bridge.
+// Package gateway exposes the Bot Service messaging endpoint. Route infrastructure is
+// assembled by the composition root; this package only adapts inbound HTTP traffic.
 package gateway
 
 import (
@@ -17,13 +17,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
-
 	"golang.org/x/time/rate"
 
-	"github.com/codentient/teams-a2a/internal/agent"
-	"github.com/codentient/teams-a2a/internal/bridge"
-	"github.com/codentient/teams-a2a/internal/config"
+	"github.com/codentient/teams-a2a/internal/domain"
 	"github.com/codentient/teams-a2a/internal/identity"
 	"github.com/codentient/teams-a2a/internal/metrics"
 	"github.com/codentient/teams-a2a/internal/store"
@@ -32,28 +28,59 @@ import (
 
 const dedupeTTL = 30 * time.Minute
 
-type route struct {
-	cfg       config.Route
-	agent     *agent.Agent
-	bridge    *bridge.Bridge
-	connector *teams.Connector
-	limiter   *userLimiter
-	roles     *roleCache
+// Validator is the inbound Bot Connector token validator. The concrete Teams
+// validator is supplied by the composition root.
+type Validator interface {
+	Validate(ctx context.Context, authHeader string, act *teams.Activity) (*teams.Claims, error)
+	Refresh(ctx context.Context) error
+	StartBackgroundRefresh(ctx context.Context, onError func(error))
+}
+
+// Connector is the outbound Teams connector surface used by inbound activities.
+type Connector interface {
+	SendToConversation(ctx context.Context, serviceURL, conversationID string, act *teams.Activity) (string, error)
+	ReplyToActivity(ctx context.Context, serviceURL, conversationID, replyToID string, act *teams.Activity) (string, error)
+	GetMember(ctx context.Context, serviceURL, conversationID, memberID string) (*teams.Member, error)
+}
+
+// JWKS publishes the public keys used to validate agent user tokens.
+type JWKS interface {
+	JWKS() map[string]any
+}
+
+// SinkFactory creates a channel-neutral sink for one inbound Teams activity.
+// The composition root binds the route's connector and rendering policy here.
+type SinkFactory func(ctx context.Context, act *teams.Activity) domain.Sink
+
+// Route contains the inbound policy and prebuilt application/channel ports for one
+// Teams bot and agent pair.
+type Route struct {
+	Config    RouteOptions
+	Handler   domain.TurnHandler
+	Discovery domain.DiscoveryAPI
+	Connector Connector
+	NewSink   SinkFactory
+
+	limiter *userLimiter
+	roles   *roleCache
 }
 
 // Server handles Bot Service traffic for every configured route.
 type Server struct {
-	cfg         *config.Config
-	refreshOnce sync.Once
-	rejectLog   *rate.Limiter
-	userMu      sync.Mutex
-	userTurns   map[string]int
-	log         *slog.Logger
-	validator   *teams.Validator
-	store       store.Store
-	metrics     *metrics.Metrics
-	routes      map[string]*route // lower-case bot appId
-	signers     []*agent.UserJWTSigner
+	options        Options
+	now            func() time.Time
+	refreshOnce    sync.Once
+	rejectLog      *rate.Limiter
+	userMu         sync.Mutex
+	userTurns      map[string]int
+	log            *slog.Logger
+	validator      Validator
+	dedupe         store.DeliveryDedupe
+	health         store.HealthChecker
+	metrics        metrics.Observer
+	metricsHandler http.Handler
+	routes         map[string]*Route // lower-case bot appId
+	signers        []JWKS
 
 	sem     chan struct{}
 	wg      sync.WaitGroup
@@ -63,89 +90,88 @@ type Server struct {
 	readyMu sync.RWMutex
 }
 
-// Deps lets tests and main inject shared infrastructure.
+// Deps contains the prebuilt routes and narrow ports shared by the HTTP adapter.
 type Deps struct {
-	Store   store.Store
-	Metrics *metrics.Metrics
-	Logger  *slog.Logger
-	// HTTPClient is used for Microsoft endpoints and agents unless overridden.
-	HTTPClient *http.Client
-	// AgentHTTPClient, if set, is used for A2A calls (long-lived streams need no overall timeout).
-	AgentHTTPClient *http.Client
-	// Version is reported as teams_a2a_build_info{version}.
+	Routes         []Route
+	Validator      Validator
+	Dedupe         store.DeliveryDedupe
+	Health         store.HealthChecker
+	Metrics        metrics.Observer
+	MetricsHandler http.Handler
+	Signers        []JWKS
+	Logger         *slog.Logger
+	// Version is reported through metrics.Observer.BuildInfo.
 	Version string
 }
 
-func New(cfg *config.Config, d Deps) (*Server, error) {
+func New(options Options, d Deps) (*Server, error) {
+	if options.MaxBodyBytes <= 0 {
+		options.MaxBodyBytes = defaultMaxBodyBytes
+	}
+	if options.MaxConcurrentTurns <= 0 {
+		options.MaxConcurrentTurns = defaultMaxConcurrentTurns
+	}
+	if options.MaxTurnsPerUser <= 0 {
+		options.MaxTurnsPerUser = min(defaultMaxTurnsPerUser, options.MaxConcurrentTurns)
+	}
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
 	if d.Metrics == nil {
-		d.Metrics = metrics.New()
+		d.Metrics = metrics.NewNoop()
 	}
-	if d.AgentHTTPClient == nil {
-		d.AgentHTTPClient = d.HTTPClient
+	if d.MetricsHandler == nil {
+		d.MetricsHandler = http.NotFoundHandler()
 	}
-	appIDs := make([]string, 0, len(cfg.Routes))
-	for _, r := range cfg.Routes {
-		appIDs = append(appIDs, r.Bot.AppID)
+	if d.Validator == nil {
+		return nil, fmt.Errorf("gateway: validator is required")
+	}
+	if d.Dedupe == nil {
+		return nil, fmt.Errorf("gateway: delivery dedupe is required")
+	}
+	if d.Health == nil {
+		return nil, fmt.Errorf("gateway: health checker is required")
+	}
+	now := options.Now
+	if now == nil {
+		now = time.Now
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	d.Metrics.BuildInfo.WithLabelValues(d.Version).Set(1)
+	d.Metrics.BuildInfo(d.Version)
 	s := &Server{
-		cfg:       cfg,
-		log:       d.Logger,
-		validator: teams.NewValidator(cfg.Teams.OpenIDMetadataURL, cfg.Teams.Issuer, appIDs, cfg.Teams.AllowedChannels, d.HTTPClient),
-		store:     d.Store,
-		metrics:   d.Metrics,
-		routes:    map[string]*route{},
-		sem:       make(chan struct{}, cfg.Server.MaxConcurrentTurns),
-		baseCtx:   ctx,
-		cancel:    cancel,
-		rejectLog: rate.NewLimiter(1, 5),
-		userTurns: map[string]int{},
+		options:        options,
+		now:            now,
+		log:            d.Logger,
+		validator:      d.Validator,
+		dedupe:         d.Dedupe,
+		health:         d.Health,
+		metrics:        d.Metrics,
+		metricsHandler: d.MetricsHandler,
+		routes:         map[string]*Route{},
+		signers:        slices.Clone(d.Signers),
+		sem:            make(chan struct{}, options.MaxConcurrentTurns),
+		baseCtx:        ctx,
+		cancel:         cancel,
+		rejectLog:      rate.NewLimiter(1, 5),
+		userTurns:      map[string]int{},
 	}
-	policy := teams.ServiceURLPolicy{Allowlist: cfg.Teams.ServiceURLAllowlist, AllowInsecure: cfg.Teams.AllowInsecureServiceURLs}
-	for _, rc := range cfg.Routes {
-		tokens, err := teams.NewTokenSource(cfg.Teams, rc.Bot, d.HTTPClient)
-		if err != nil {
+	for _, rc := range d.Routes {
+		appID := strings.ToLower(rc.Config.BotAppID)
+		if appID == "" {
 			cancel()
-			return nil, fmt.Errorf("route %s: %w", rc.Name, err)
+			return nil, fmt.Errorf("gateway: route %s has no bot appId", rc.Config.Name)
 		}
-		creds, signer, err := agent.NewCredentials(rc.Agent.Auth, d.HTTPClient)
-		if err != nil {
+		if _, exists := s.routes[appID]; exists {
 			cancel()
-			return nil, fmt.Errorf("route %s: %w", rc.Name, err)
+			return nil, fmt.Errorf("gateway: duplicate bot appId %s", rc.Config.BotAppID)
 		}
-		if signer != nil {
-			s.signers = append(s.signers, signer)
+		if rc.Handler == nil || rc.Discovery == nil || rc.Connector == nil || rc.NewSink == nil {
+			cancel()
+			return nil, fmt.Errorf("gateway: route %s is missing a required port", rc.Config.Name)
 		}
-		conn := teams.NewConnector(tokens, policy, d.HTTPClient)
-		conn.Observe = d.Metrics.ObserveConnector
-		ag := agent.New(rc.Agent, creds, agentClient(d.AgentHTTPClient, rc.Agent.ResponseHeaderTimeout.Duration))
-		name := rc.Name
-		br := bridge.New(bridge.Options{
-			Store:            d.Store,
-			Agent:            ag,
-			TurnTimeout:      rc.TurnTimeout.Duration,
-			ShowToolActivity: rc.ToolActivityEnabled(),
-			ApprovalPolicy:   rc.ApprovalPolicy,
-			ApprovalTTL:      rc.ApprovalTTL.Duration,
-			ForwardMetadata:  rc.Agent.ForwardMetadataEnabled(),
-			Logger:           d.Logger.With("route", name),
-			ObserveTurn: func(outcome string, total, first time.Duration) {
-				d.Metrics.Turns.WithLabelValues(name, outcome).Inc()
-				d.Metrics.TurnDuration.WithLabelValues(name).Observe(total.Seconds())
-				if first > 0 {
-					d.Metrics.FirstOutput.WithLabelValues(name).Observe(first.Seconds())
-				}
-			},
-		})
-		s.routes[strings.ToLower(rc.Bot.AppID)] = &route{
-			cfg: rc, agent: ag, bridge: br, connector: conn,
-			limiter: newUserLimiter(rc.RateLimit.PerMinute, rc.RateLimit.Burst),
-			roles:   newRoleCache(time.Hour, 10_000),
-		}
+		rc.limiter = newUserLimiter(rc.Config.RateLimitPerMinute, rc.Config.RateLimitBurst, s.now)
+		rc.roles = newRoleCache(time.Hour, 10_000, s.now)
+		s.routes[appID] = &rc
 	}
 	return s, nil
 }
@@ -163,10 +189,10 @@ func (s *Server) Warmup(ctx context.Context) error {
 		})
 	})
 	for _, r := range s.routes {
-		if card, err := r.agent.Card(ctx); err != nil {
-			s.log.Warn("agent card not available yet", "route", r.cfg.Name, "err", err)
+		if card, err := r.Discovery.Card(ctx); err != nil {
+			s.log.Warn("agent card not available yet", "route", r.Config.Name, "err", err)
 		} else {
-			s.log.Info("agent ready", "route", r.cfg.Name, "agent", card.Name, "streaming", card.Capabilities.Streaming, "hitl", r.agent.HITL(card))
+			s.log.Info("agent ready", "route", r.Config.Name, "agent", card.Name, "streaming", card.Streaming, "hitl", r.Discovery.HITL(card))
 		}
 	}
 	return nil
@@ -193,13 +219,12 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/messages", s.handleMessages)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
+		start := s.now()
 		sw := &statusWriter{ResponseWriter: w, code: http.StatusOK}
 		mux.ServeHTTP(sw, r)
 		if r.URL.Path == "/api/messages" {
 			code := strconv.Itoa(sw.code)
-			s.metrics.HTTPRequests.WithLabelValues(code).Inc()
-			s.metrics.HTTPDuration.WithLabelValues(code).Observe(time.Since(start).Seconds())
+			s.metrics.HTTPRequest(code, s.now().Sub(start))
 		}
 	})
 }
@@ -214,17 +239,27 @@ func (s *Server) AdminHandler() http.Handler {
 		s.readyMu.RUnlock()
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
-		if !ready || s.store.Ping(ctx) != nil {
+		if !ready || s.health.Ping(ctx) != nil {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 	})
-	mux.Handle("GET /metrics", promhttp.HandlerFor(s.metrics.Registry, promhttp.HandlerOpts{}))
+	mux.Handle("GET /metrics", s.metricsHandler)
 	mux.HandleFunc("GET /.well-known/jwks.json", func(w http.ResponseWriter, _ *http.Request) {
 		keys := []any{}
 		for _, sg := range s.signers {
-			keys = append(keys, sg.JWKS()["keys"].([]map[string]any)[0])
+			if sg == nil {
+				continue
+			}
+			switch published := sg.JWKS()["keys"].(type) {
+			case []map[string]any:
+				for _, key := range published {
+					keys = append(keys, key)
+				}
+			case []any:
+				keys = append(keys, published...)
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "public, max-age=300")
@@ -235,8 +270,8 @@ func (s *Server) AdminHandler() http.Handler {
 
 func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 	reject := func(status int, reason string) {
-		s.metrics.AuthFailures.WithLabelValues(fmt.Sprint(status)).Inc()
-		if s.rejectLog.Allow() { // sampled: unauthenticated traffic must not flood the logs
+		s.metrics.AuthFailure(fmt.Sprint(status))
+		if s.rejectLog.AllowN(s.now(), 1) { // sampled: unauthenticated traffic must not flood the logs
 			s.log.Warn("rejected inbound request", "status", status, "reason", reason, "remote", r.RemoteAddr)
 		}
 		http.Error(w, http.StatusText(status), status)
@@ -246,7 +281,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusUnauthorized, "missing bearer token")
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, s.cfg.Server.MaxBodyBytes)
+	r.Body = http.MaxBytesReader(w, r.Body, s.options.MaxBodyBytes)
 	var act teams.Activity
 	if err := json.NewDecoder(r.Body).Decode(&act); err != nil {
 		http.Error(w, "invalid activity", http.StatusBadRequest)
@@ -263,13 +298,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rt := s.routes[strings.ToLower(claims.AppID)]
+	if rt == nil {
+		reject(http.StatusUnauthorized, "unknown bot application")
+		return
+	}
 	if act.Recipient != nil && act.Recipient.ID != "" && !strings.HasSuffix(strings.ToLower(act.Recipient.ID), strings.ToLower(claims.AppID)) {
-		s.metrics.AuthFailures.WithLabelValues("403").Inc()
+		s.metrics.AuthFailure("403")
 		http.Error(w, "recipient does not match token audience", http.StatusForbidden)
 		return
 	}
 	result := s.dispatch(r.Context(), rt, &act)
-	s.metrics.Activities.WithLabelValues(rt.cfg.Name, act.Type, result).Inc()
+	s.metrics.Activity(rt.Config.Name, act.Type, result)
 	if act.Type == teams.ActivityInvoke {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":200}`))
@@ -280,17 +319,17 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 
 // dispatch decides what to do with a validated activity and returns a metrics label.
 // It never blocks on the agent: Bot Service expects an answer within 15 seconds.
-func (s *Server) dispatch(ctx context.Context, rt *route, act *teams.Activity) string {
+func (s *Server) dispatch(ctx context.Context, rt *Route, act *teams.Activity) string {
 	tenant := act.TenantID()
-	if !slices.Contains(rt.cfg.AllowedTenants, tenant) {
-		s.log.Warn("dropping activity from a tenant that is not allowed", "route", rt.cfg.Name, "tenant", tenant)
+	if !slices.Contains(rt.Config.AllowedTenants, tenant) {
+		s.log.Warn("dropping activity from a tenant that is not allowed", "route", rt.Config.Name, "tenant", tenant)
 		return "tenant_denied"
 	}
 	if act.Conversation == nil || act.Conversation.ID == "" {
 		return "ignored"
 	}
 	if act.ID != "" {
-		first, err := s.store.FirstDelivery(ctx, rt.cfg.Name+":"+act.ID, dedupeTTL)
+		first, err := s.dedupe.FirstDelivery(ctx, rt.Config.Name+":"+act.ID, dedupeTTL)
 		if err == nil && !first {
 			return "duplicate"
 		}
@@ -299,13 +338,13 @@ func (s *Server) dispatch(ctx context.Context, rt *route, act *teams.Activity) s
 	case teams.ActivityMessage:
 		return s.onMessage(rt, act)
 	case teams.ActivityConversationUpdate:
-		if rt.cfg.Welcome != "" && act.Recipient != nil && slices.ContainsFunc(act.MembersAdded, func(m teams.ChannelAccount) bool {
+		if rt.Config.Welcome != "" && act.Recipient != nil && slices.ContainsFunc(act.MembersAdded, func(m teams.ChannelAccount) bool {
 			return m.ID == act.Recipient.ID
 		}) {
 			s.background(func(ctx context.Context) {
-				_, err := rt.connector.SendToConversation(ctx, act.ServiceURL, act.Conversation.ID, teams.MessageActivity(rt.cfg.Welcome))
+				_, err := rt.Connector.SendToConversation(ctx, act.ServiceURL, act.Conversation.ID, teams.MessageActivity(rt.Config.Welcome))
 				if err != nil {
-					s.log.Warn("send welcome", "route", rt.cfg.Name, "err", err)
+					s.log.Warn("send welcome", "route", rt.Config.Name, "err", err)
 				}
 			}, 30*time.Second)
 			return "welcome"
@@ -318,47 +357,53 @@ func (s *Server) dispatch(ctx context.Context, rt *route, act *teams.Activity) s
 // sender, or for a card submission the user the card was issued to. The key is always bound
 // to the route and the conversation the activity arrived in, so a card can only address
 // sessions of its own chat; who may answer is then enforced by the bridge.
-func (s *Server) sessionKey(rt *route, act *teams.Activity, owner string) string {
-	parts := []string{rt.cfg.Name, act.Conversation.ID}
-	if rt.cfg.SessionScope == "user" && !act.IsPersonal() {
+func (s *Server) sessionKey(rt *Route, act *teams.Activity, owner string) string {
+	parts := []string{rt.Config.Name, act.Conversation.ID}
+	if rt.Config.SessionScope == "user" && !act.IsPersonal() {
 		parts = append(parts, owner)
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
 }
 
-func (s *Server) onMessage(rt *route, act *teams.Activity) string {
+func (s *Server) onMessage(rt *Route, act *teams.Activity) string {
 	if act.From == nil || act.From.AADObjectID == "" {
 		return "no_identity" // bots, anonymous meeting guests, etc.
 	}
 	notice := func(text string) {
 		s.background(func(ctx context.Context) {
-			_, _ = rt.connector.ReplyToActivity(ctx, act.ServiceURL, act.Conversation.ID, act.ID, teams.MessageActivity(text))
+			_, _ = rt.Connector.ReplyToActivity(ctx, act.ServiceURL, act.Conversation.ID, act.ID, teams.MessageActivity(text))
 		}, 30*time.Second)
 	}
-	if len(rt.cfg.AllowedUsers) > 0 && !slices.Contains(rt.cfg.AllowedUsers, act.From.AADObjectID) {
+	if len(rt.Config.AllowedUsers) > 0 && !slices.Contains(rt.Config.AllowedUsers, act.From.AADObjectID) {
 		notice("Sorry, you don't have access to this agent.")
 		return "user_denied"
 	}
-	if !rt.limiter.Allow(rt.cfg.Name + ":" + act.From.AADObjectID) {
+	if !rt.limiter.Allow(rt.Config.Name + ":" + act.From.AADObjectID) {
 		notice("You're sending messages faster than I can handle. Please wait a moment.")
 		return "rate_limited"
 	}
 
-	turn := bridge.Turn{
+	tenant := act.TenantID()
+	turn := domain.Turn{
 		SessionKey: s.sessionKey(rt, act, act.From.AADObjectID),
 		User: identity.User{
-			ID:            act.From.AADObjectID,
-			ChannelUserID: act.From.ID,
-			Name:          act.From.Name,
-			TenantID:      act.TenantID(),
+			ID:       act.From.AADObjectID,
+			Name:     act.From.Name,
+			TenantID: tenant,
+			Attributes: map[string]string{
+				"aadObjectId": act.From.AADObjectID,
+				"teamsUserId": act.From.ID,
+				"userName":    act.From.Name,
+				"tenantId":    tenant,
+			},
 		},
 		Text: act.TextWithoutBotMention(),
 	}
 	if len(act.Value) > 0 {
 		var v map[string]any
 		if json.Unmarshal(act.Value, &v) == nil {
-			if meta, ours := v[bridge.SubmitKey].(map[string]any); ours {
+			if meta, ours := v["teamsA2A"].(map[string]any); ours {
 				turn.Submission = v
 				if owner, _ := meta["owner"].(string); owner != "" {
 					turn.SessionKey = s.sessionKey(rt, act, owner)
@@ -373,14 +418,14 @@ func (s *Server) onMessage(rt *route, act *teams.Activity) string {
 	turn.Metadata = map[string]any{
 		"teams-a2a-gateway/channel":          act.ChannelID,
 		"teams-a2a-gateway/conversationType": act.Conversation.ConversationType,
-		"teams-a2a-gateway/tenantId":         turn.User.TenantID,
+		"teams-a2a-gateway/tenantId":         tenant,
 		"teams-a2a-gateway/userName":         act.From.Name,
 		"teams-a2a-gateway/locale":           act.Locale,
 	}
 
 	user := act.From.AADObjectID
 	if !s.acquireUserTurn(user) {
-		notice(fmt.Sprintf("You already have %d requests running. Please wait for one to finish.", s.cfg.Server.MaxTurnsPerUser))
+		notice(fmt.Sprintf("You already have %d requests running. Please wait for one to finish.", s.options.MaxTurnsPerUser))
 		return "user_busy"
 	}
 	select {
@@ -390,29 +435,18 @@ func (s *Server) onMessage(rt *route, act *teams.Activity) string {
 		notice("I'm handling a lot of requests right now. Please try again in a minute.")
 		return "overloaded"
 	}
-	sink := teams.NewSink(teams.SinkOptions{
-		Connector:      rt.connector,
-		ServiceURL:     act.ServiceURL,
-		ConversationID: act.Conversation.ID,
-		ReplyToID:      act.ID,
-		Stream:         rt.cfg.StreamingEnabled() && act.IsPersonal(),
-		Interval:       rt.cfg.StreamInterval.Duration,
-		AILabel:        rt.cfg.AILabelEnabled(),
-		RequesterOnly:  rt.cfg.ApprovalPolicy == "requester" && !act.IsPersonal(),
-		Cards:          teams.CardPolicy{Enabled: rt.cfg.Agent.Cards.Enabled, AllowedHosts: rt.cfg.Agent.Cards.AllowedHosts},
-		Logger:         s.log.With("route", rt.cfg.Name),
-	})
 	s.background(func(ctx context.Context) {
 		defer func() { <-s.sem; s.releaseUserTurn(user) }()
-		s.metrics.InFlight.Inc()
-		defer s.metrics.InFlight.Dec()
-		if rt.cfg.DenyGuests && !s.memberAllowed(ctx, rt, act) {
+		s.metrics.InFlight(1)
+		defer s.metrics.InFlight(-1)
+		if rt.Config.DenyGuests && !s.memberAllowed(ctx, rt, act) {
 			return
 		}
-		if err := rt.bridge.Handle(ctx, turn, sink); err != nil {
-			s.log.Error("turn failed", "route", rt.cfg.Name, "err", err)
+		sink := rt.NewSink(ctx, act)
+		if err := rt.Handler.Handle(ctx, turn, sink); err != nil {
+			s.log.Error("turn failed", "route", rt.Config.Name, "err", err)
 		}
-	}, rt.cfg.TurnTimeout.Duration+2*time.Minute)
+	}, rt.Config.TurnTimeout+2*time.Minute)
 	return "accepted"
 }
 
@@ -421,7 +455,7 @@ func (s *Server) onMessage(rt *route, act *teams.Activity) string {
 func (s *Server) acquireUserTurn(user string) bool {
 	s.userMu.Lock()
 	defer s.userMu.Unlock()
-	if s.userTurns[user] >= s.cfg.Server.MaxTurnsPerUser {
+	if s.userTurns[user] >= s.options.MaxTurnsPerUser {
 		return false
 	}
 	s.userTurns[user]++
@@ -447,40 +481,17 @@ func (w *statusWriter) WriteHeader(code int) {
 	w.ResponseWriter.WriteHeader(code)
 }
 
-// agentClient returns hc, or a copy whose transport waits up to timeout for the agent's first
-// response byte, for agents that answer synchronously.
-func agentClient(hc *http.Client, timeout time.Duration) *http.Client {
-	if timeout <= 0 {
-		return hc
-	}
-	if hc == nil {
-		hc = http.DefaultClient
-	}
-	base, ok := hc.Transport.(*http.Transport)
-	if hc.Transport == nil {
-		base, ok = http.DefaultTransport.(*http.Transport)
-	}
-	if !ok {
-		return hc
-	}
-	t := base.Clone()
-	t.ResponseHeaderTimeout = timeout
-	c := *hc
-	c.Transport = t
-	return &c
-}
-
 // memberAllowed enforces denyGuests: guests are refused, and so is everyone whose role cannot
 // be verified. It runs in the background turn because the roster lookup is a network call.
-func (s *Server) memberAllowed(ctx context.Context, rt *route, act *teams.Activity) bool {
+func (s *Server) memberAllowed(ctx context.Context, rt *Route, act *teams.Activity) bool {
 	reply := func(text string) {
-		_, _ = rt.connector.ReplyToActivity(ctx, act.ServiceURL, act.Conversation.ID, act.ID, teams.MessageActivity(text))
+		_, _ = rt.Connector.ReplyToActivity(ctx, act.ServiceURL, act.Conversation.ID, act.ID, teams.MessageActivity(text))
 	}
 	role, ok := rt.roles.get(act.From.AADObjectID)
 	if !ok {
-		m, err := rt.connector.GetMember(ctx, act.ServiceURL, act.Conversation.ID, act.From.ID)
+		m, err := rt.Connector.GetMember(ctx, act.ServiceURL, act.Conversation.ID, act.From.ID)
 		if err != nil {
-			s.log.Warn("member role lookup failed; refusing", "route", rt.cfg.Name, "err", err)
+			s.log.Warn("member role lookup failed; refusing", "route", rt.Config.Name, "err", err)
 			reply("I couldn't verify your access right now. Please try again later.")
 			return false
 		}
@@ -488,7 +499,7 @@ func (s *Server) memberAllowed(ctx context.Context, rt *route, act *teams.Activi
 		rt.roles.put(act.From.AADObjectID, role)
 	}
 	if role == "guest" {
-		s.log.Info("guest refused", "route", rt.cfg.Name)
+		s.log.Info("guest refused", "route", rt.Config.Name)
 		reply("Sorry, guests can't use this agent.")
 		return false
 	}
@@ -501,6 +512,7 @@ type roleCache struct {
 	mu   sync.Mutex
 	ttl  time.Duration
 	max  int
+	now  func() time.Time
 	data map[string]roleEntry
 }
 
@@ -509,15 +521,18 @@ type roleEntry struct {
 	expires time.Time
 }
 
-func newRoleCache(ttl time.Duration, max int) *roleCache {
-	return &roleCache{ttl: ttl, max: max, data: map[string]roleEntry{}}
+func newRoleCache(ttl time.Duration, max int, now func() time.Time) *roleCache {
+	if now == nil {
+		now = time.Now
+	}
+	return &roleCache{ttl: ttl, max: max, now: now, data: map[string]roleEntry{}}
 }
 
 func (c *roleCache) get(user string) (string, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	e, ok := c.data[user]
-	if !ok || time.Now().After(e.expires) {
+	if !ok || c.now().After(e.expires) {
 		return "", false
 	}
 	return e.role, true
@@ -529,7 +544,7 @@ func (c *roleCache) put(user, role string) {
 	if len(c.data) >= c.max {
 		c.data = map[string]roleEntry{}
 	}
-	c.data[user] = roleEntry{role: role, expires: time.Now().Add(c.ttl)}
+	c.data[user] = roleEntry{role: role, expires: c.now().Add(c.ttl)}
 }
 
 // background runs work detached from the inbound request but tracked for graceful shutdown.

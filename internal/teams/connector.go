@@ -75,17 +75,41 @@ func (e *ConnectorError) Error() string {
 	return fmt.Sprintf("bot connector status %d %s", e.Status, e.Code)
 }
 
+// ConnectorObserver records a Connector request's operation, status, and duration.
+// It is intentionally narrower than the application metrics port.
+type ConnectorObserver func(op string, status int, d time.Duration)
+
 // Connector is a minimal Bot Connector REST client for one bot identity.
 type Connector struct {
 	tokens TokenSource
 	policy ServiceURLPolicy
 	hc     *http.Client
+	now    func() time.Time
+	after  func(time.Duration) <-chan time.Time
 	// Observe, if set, is called after every request with the operation and status code.
-	Observe func(op string, status int, d time.Duration)
+	Observe ConnectorObserver
 }
 
-func NewConnector(tokens TokenSource, policy ServiceURLPolicy, hc *http.Client) *Connector {
-	return &Connector{tokens: tokens, policy: policy, hc: httpx.NoRedirects(hc)}
+func NewConnector(tokens TokenSource, policy ServiceURLPolicy, hc *http.Client, clock ...func() time.Time) *Connector {
+	now := time.Now
+	if len(clock) > 0 && clock[0] != nil {
+		now = clock[0]
+	}
+	return &Connector{tokens: tokens, policy: policy, hc: httpx.NoRedirects(hc), now: now, after: time.After}
+}
+
+func (c *Connector) currentTime() time.Time {
+	if c.now == nil {
+		return time.Now()
+	}
+	return c.now()
+}
+
+func (c *Connector) afterFunc() func(time.Duration) <-chan time.Time {
+	if c.after == nil {
+		return time.After
+	}
+	return c.after
 }
 
 type resourceResponse struct {
@@ -147,7 +171,7 @@ func (c *Connector) do(ctx context.Context, op, method, serviceURL, path string,
 		select {
 		case <-ctx.Done():
 			return "", ctx.Err()
-		case <-time.After(retryAfter):
+		case <-c.afterFunc()(retryAfter):
 		}
 	}
 }
@@ -165,17 +189,17 @@ func (c *Connector) once(ctx context.Context, op, method, endpoint string, body 
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json; charset=utf-8")
-	start := time.Now()
+	start := c.currentTime()
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if c.Observe != nil {
-			c.Observe(op, 0, time.Since(start))
+			c.Observe(op, 0, c.currentTime().Sub(start))
 		}
 		return "", 0, err
 	}
 	defer resp.Body.Close()
 	if c.Observe != nil {
-		c.Observe(op, resp.StatusCode, time.Since(start))
+		c.Observe(op, resp.StatusCode, c.currentTime().Sub(start))
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -223,17 +247,17 @@ func (c *Connector) GetMember(ctx context.Context, serviceURL, conversationID, m
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-	start := time.Now()
+	start := c.currentTime()
 	resp, err := c.hc.Do(req)
 	if err != nil {
 		if c.Observe != nil {
-			c.Observe("get_member", 0, time.Since(start))
+			c.Observe("get_member", 0, c.currentTime().Sub(start))
 		}
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if c.Observe != nil {
-		c.Observe("get_member", resp.StatusCode, time.Since(start))
+		c.Observe("get_member", resp.StatusCode, c.currentTime().Sub(start))
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != http.StatusOK {

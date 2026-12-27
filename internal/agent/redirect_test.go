@@ -9,10 +9,9 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/a2aproject/a2a-go/v2/a2a"
-
-	"github.com/codentient/teams-a2a/internal/config"
+	"github.com/codentient/teams-a2a/internal/domain"
 	"github.com/codentient/teams-a2a/internal/identity"
+	"github.com/codentient/teams-a2a/internal/secret"
 	"github.com/codentient/teams-a2a/internal/testagent"
 )
 
@@ -59,16 +58,18 @@ func TestAgentCallDoesNotFollowRedirects(t *testing.T) {
 				ta.Handler(legit.URL, "/agents/kagent/demo").ServeHTTP(w, r)
 			}))
 			defer legit.Close()
-			cfg := config.Agent{
-				CardURL:         legit.URL + "/agents/kagent/demo/.well-known/agent-card.json",
-				IdentityHeaders: map[string]string{"X-User-Id": "aadObjectId"},
+			cfg := Options{
+				CardURL:             legit.URL + "/agents/kagent/demo/.well-known/agent-card.json",
+				IdentityHeaders:     map[string]string{"X-User-Id": "aadObjectId"},
+				CardRefreshInterval: 1 << 40,
 			}
-			cfg.CardRefreshInterval.Duration = 1 << 40
-			creds, _, _ := NewCredentials(config.AgentAuth{Type: "bearer", Token: &config.SecretRef{Value: "agent-bearer-token"}}, nil)
+			creds, _, _ := NewCredentials(AuthOptions{Type: "bearer", Token: &secret.Reference{Value: "agent-bearer-token"}}, secret.EnvironmentResolver{}, nil)
 			ag := New(cfg, creds, http.DefaultClient) // a client that follows redirects
-			ctx := identity.With(context.Background(), identity.User{ID: "alice-oid"})
+			ctx := context.Background()
+			user := identity.User{ID: "alice-oid"}
 			var failed bool
-			for _, err := range ag.Stream(ctx, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("prod db password is hunter2"))) {
+			msg := domain.NewMessage(domain.MessageRoleUser, domain.NewTextPart("prod db password is hunter2"))
+			for _, err := range ag.Stream(ctx, user, msg) {
 				if err != nil {
 					failed = true
 				}
@@ -89,9 +90,9 @@ func TestOAuth2TokenRequestDoesNotFollowRedirects(t *testing.T) {
 		http.Redirect(w, r, tr.srv.URL, http.StatusTemporaryRedirect)
 	}))
 	defer tokenURL.Close()
-	creds, _, err := NewCredentials(config.AgentAuth{Type: "oauth2ClientCredentials", OAuth2: &config.OAuth2{
-		TokenURL: tokenURL.URL, ClientID: "id", ClientSecret: &config.SecretRef{Value: "client-secret"},
-	}}, http.DefaultClient)
+	creds, _, err := NewCredentials(AuthOptions{Type: "oauth2ClientCredentials", OAuth2: &OAuth2Options{
+		TokenURL: tokenURL.URL, ClientID: "id", ClientSecret: secret.Reference{Value: "client-secret"},
+	}}, secret.EnvironmentResolver{}, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}

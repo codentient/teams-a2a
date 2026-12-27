@@ -8,10 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a2aproject/a2a-go/v2/a2a"
-
+	"github.com/codentient/teams-a2a/internal/domain"
 	"github.com/codentient/teams-a2a/internal/identity"
-	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/store/memory"
 )
 
 // Security review L2: streamed answers must cost linear time, not quadratic.
@@ -19,10 +18,10 @@ func TestAccumulatorIsLinearInStreamedChunks(t *testing.T) {
 	run := func(n int) time.Duration {
 		acc := newAccumulator()
 		start := time.Now()
-		var id a2a.ArtifactID = "a"
+		var id domain.ArtifactID = "a"
 		for i := range n {
-			acc.apply(&a2a.TaskArtifactUpdateEvent{TaskID: "t", ContextID: "c", Append: i > 0,
-				Artifact: &a2a.Artifact{ID: id, Parts: []*a2a.Part{a2a.NewTextPart(strings.Repeat("x", 16))}}})
+			acc.apply(&domain.TaskArtifactUpdateEvent{TaskID: "t", ContextID: "c", Append: i > 0,
+				Artifact: &domain.Artifact{ID: id, Parts: domain.ContentParts{domain.NewTextPart(strings.Repeat("x", 16))}}})
 		}
 		if got := len(acc.text()); got != n*16 {
 			t.Fatalf("text length %d, want %d", got, n*16)
@@ -39,14 +38,14 @@ func TestAccumulatorIsLinearInStreamedChunks(t *testing.T) {
 // Merging must keep the observable behaviour: chunks merge, thoughts stay separate.
 func TestAccumulatorMergeKeepsThoughtsSeparate(t *testing.T) {
 	acc := newAccumulator()
-	first := a2a.NewArtifactEvent(info, a2a.NewTextPart("a"))
+	first := domain.NewArtifactEvent(info, domain.NewTextPart("a"))
 	acc.apply(first)
-	th := a2a.NewTextPart("thinking")
+	th := domain.NewTextPart("thinking")
 	th.SetMeta(thoughtKey, true)
-	acc.apply(a2a.NewArtifactUpdateEvent(info, first.Artifact.ID, a2a.NewTextPart("b")))
-	acc.apply(a2a.NewArtifactUpdateEvent(info, first.Artifact.ID, th))
-	acc.apply(a2a.NewArtifactUpdateEvent(info, first.Artifact.ID, a2a.NewTextPart("c")))
-	acc.apply(a2a.NewArtifactUpdateEvent(info, first.Artifact.ID, a2a.NewTextPart("d")))
+	acc.apply(domain.NewArtifactUpdateEvent(info, first.Artifact.ID, domain.NewTextPart("b")))
+	acc.apply(domain.NewArtifactUpdateEvent(info, first.Artifact.ID, th))
+	acc.apply(domain.NewArtifactUpdateEvent(info, first.Artifact.ID, domain.NewTextPart("c")))
+	acc.apply(domain.NewArtifactUpdateEvent(info, first.Artifact.ID, domain.NewTextPart("d")))
 	if got := acc.text(); got != "ab\n\ncd" {
 		t.Fatalf("text = %q, want %q", got, "ab\n\ncd")
 	}
@@ -65,27 +64,28 @@ type chunkAgent struct {
 	n, size int
 }
 
-func (a *chunkAgent) Stream(_ context.Context, m *a2a.Message) iter.Seq2[a2a.Event, error] {
-	return func(yield func(a2a.Event, error) bool) {
-		info := a2a.TaskInfo{TaskID: "t1", ContextID: "c1"}
-		first := a2a.NewArtifactEvent(info, a2a.NewTextPart(strings.Repeat("y", a.size)))
+func (a *chunkAgent) Stream(_ context.Context, _ identity.User, m *domain.Message) iter.Seq2[domain.Event, error] {
+	return func(yield func(domain.Event, error) bool) {
+		info := domain.TaskInfo{TaskID: "t1", ContextID: "c1"}
+		first := domain.NewArtifactEvent(info, domain.NewTextPart(strings.Repeat("y", a.size)))
 		if !yield(first, nil) {
 			return
 		}
 		for range a.n - 1 {
-			if !yield(a2a.NewArtifactUpdateEvent(info, first.Artifact.ID, a2a.NewTextPart(strings.Repeat("y", a.size))), nil) {
+			if !yield(domain.NewArtifactUpdateEvent(info, first.Artifact.ID, domain.NewTextPart(strings.Repeat("y", a.size))), nil) {
 				return
 			}
 		}
-		yield(&a2a.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1", Status: a2a.TaskStatus{State: a2a.TaskStateCompleted}}, nil)
+		yield(&domain.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1", Status: domain.TaskStatus{State: domain.TaskStateCompleted}}, nil)
 	}
 }
 
 func TestPartialUpdatesAreThrottled(t *testing.T) {
 	ag := &chunkAgent{n: 5000, size: 8}
-	b := New(Options{Store: store.NewMemory(time.Hour, 10), Agent: ag, TurnTimeout: time.Minute})
+	st := memory.NewMemory(time.Hour, 10)
+	b := New(Options{Sessions: st, Locks: st, Agent: ag, TurnTimeout: time.Minute})
 	sink := &countingSink{}
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: identity.User{ID: "u"}, Text: "go"}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: identity.User{ID: "u"}, Text: "go"}, sink)
 	if sink.partials > 50 {
 		t.Fatalf("5000 chunks produced %d partial renders; they should be throttled", sink.partials)
 	}
@@ -96,9 +96,10 @@ func TestPartialUpdatesAreThrottled(t *testing.T) {
 
 func TestOversizedAnswerIsStopped(t *testing.T) {
 	ag := &chunkAgent{n: 100, size: 16 << 10} // 1.6 MiB
-	b := New(Options{Store: store.NewMemory(time.Hour, 10), Agent: ag, TurnTimeout: time.Minute})
+	st := memory.NewMemory(time.Hour, 10)
+	b := New(Options{Sessions: st, Locks: st, Agent: ag, TurnTimeout: time.Minute})
 	sink := &countingSink{}
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: identity.User{ID: "u"}, Text: "go"}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: identity.User{ID: "u"}, Text: "go"}, sink)
 	if len(ag.canceled) != 1 || ag.canceled[0] != "t1" {
 		t.Fatalf("the agent task should be cancelled when the answer exceeds the limit, canceled=%v", ag.canceled)
 	}

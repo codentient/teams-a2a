@@ -8,7 +8,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/codentient/teams-a2a/internal/config"
+	"github.com/codentient/teams-a2a/internal/secret"
 )
 
 type trap struct {
@@ -65,9 +65,10 @@ func TestConnectorDoesNotFollowRedirects(t *testing.T) {
 func TestBotTokenRequestDoesNotFollowRedirects(t *testing.T) {
 	tr := newTrap(t)
 	authority := redirectTo(t, tr.srv.URL)
-	ts, err := NewTokenSource(config.Teams{LoginAuthority: authority.URL, ConnectorScope: "s"},
-		config.Bot{AppID: "app", TenantID: "tenant", Auth: config.BotAuth{Type: "clientSecret", ClientSecret: &config.SecretRef{Value: "bot-secret"}}},
-		http.DefaultClient)
+	ts, err := NewTokenSource(TokenOptions{
+		LoginAuthority: authority.URL, ConnectorScope: "s", AppID: "app", TenantID: "tenant", AuthType: "clientSecret",
+		ClientSecret: &secret.Reference{Value: "bot-secret"},
+	}, secret.EnvironmentResolver{}, http.DefaultClient)
 	if err != nil {
 		t.Fatal(err)
 	}
