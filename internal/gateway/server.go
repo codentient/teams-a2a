@@ -337,6 +337,10 @@ func (s *Server) dispatch(ctx context.Context, rt *Route, act *teams.Activity) s
 	switch act.Type {
 	case teams.ActivityMessage:
 		return s.onMessage(rt, act)
+	case teams.ActivityInvoke:
+		if hasGatewaySubmission(act) {
+			return s.onMessage(rt, act)
+		}
 	case teams.ActivityConversationUpdate:
 		if rt.Config.Welcome != "" && act.Recipient != nil && slices.ContainsFunc(act.MembersAdded, func(m teams.ChannelAccount) bool {
 			return m.ID == act.Recipient.ID
@@ -364,6 +368,11 @@ func (s *Server) sessionKey(rt *Route, act *teams.Activity, owner string) string
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+func hasGatewaySubmission(act *teams.Activity) bool {
+	var v map[string]any
+	return json.Unmarshal(act.Value, &v) == nil && v["teamsA2A"] != nil
 }
 
 func (s *Server) onMessage(rt *Route, act *teams.Activity) string {
@@ -400,18 +409,28 @@ func (s *Server) onMessage(rt *Route, act *teams.Activity) string {
 		},
 		Text: act.TextWithoutBotMention(),
 	}
+	if submission, ok := teams.ParseFormSubmission(act); ok {
+		turn.FormSubmission = submission
+	}
 	if len(act.Value) > 0 {
 		var v map[string]any
 		if json.Unmarshal(act.Value, &v) == nil {
 			if meta, ours := v["teamsA2A"].(map[string]any); ours {
-				turn.Submission = v
-				if owner, _ := meta["owner"].(string); owner != "" {
-					turn.SessionKey = s.sessionKey(rt, act, owner)
+				if _, general := meta["form"]; general {
+					if turn.FormSubmission == nil {
+						notice("That form submission is invalid or no longer supported.")
+						return "invalid_form"
+					}
+				} else {
+					turn.Submission = v
+					if owner, _ := meta["owner"].(string); owner != "" {
+						turn.SessionKey = s.sessionKey(rt, act, owner)
+					}
 				}
 			}
 		}
 	}
-	if turn.Text == "" && turn.Submission == nil {
+	if turn.Text == "" && turn.Submission == nil && turn.FormSubmission == nil {
 		notice("I can only handle text messages for now.")
 		return "unsupported"
 	}

@@ -43,6 +43,7 @@ type env struct {
 	agentTS *httptest.Server
 	gw      *httptest.Server
 	srv     *gateway.Server
+	cfg     *config.Config
 	seq     atomic.Int64
 }
 
@@ -134,6 +135,7 @@ routes:
 	if os.Getenv("GATEWAY_TEST_LOGS") != "" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
+	e.cfg = cfg
 	application, err := app.New(cfg, app.Options{Logger: log, HTTPClient: http.DefaultClient})
 	if err != nil {
 		t.Fatalf("gateway composition: %v", err)
@@ -310,6 +312,21 @@ func TestConversationContextIsReused(t *testing.T) {
 	if got := e.agent.Messages()[2].ContextID; got != "" {
 		t.Errorf("after /new the context should be reset, got %q", got)
 	}
+}
+
+func formSubmissionValue(card map[string]any, values map[string]any) map[string]any {
+	data := cardSubmit(card, "Submit")
+	if data == nil {
+		return nil
+	}
+	value := make(map[string]any, len(data)+len(values))
+	for key, val := range data {
+		value[key] = val
+	}
+	for key, val := range values {
+		value[key] = val
+	}
+	return value
 }
 
 func cardSubmit(c map[string]any, title string) map[string]any {

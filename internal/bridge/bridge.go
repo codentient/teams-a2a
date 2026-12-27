@@ -113,16 +113,18 @@ func lockKey(sessionKey string) string { return "turn:" + sessionKey }
 // Handle runs one turn to completion. Errors are reported to the user through the sink;
 // the returned error is for logging and callers that need persistence failures.
 func (b *Bridge) Handle(ctx context.Context, t domain.Turn, sink domain.Sink) error {
+	ctx = withSinkInputOffer(ctx, sink)
 	log := b.o.Logger.With("session", short(t.SessionKey))
 
 	cmd := strings.ToLower(strings.TrimSpace(t.Text))
-	if t.Submission == nil && (cmd == "/help" || cmd == "help") {
+	formCallback := t.FormSubmission != nil
+	if !formCallback && t.Submission == nil && (cmd == "/help" || cmd == "help") {
 		return sink.Notice(ctx, helpText)
 	}
 	// Cancellation uses the short session-state lock rather than the execution turn lock.
 	// The running turn may still own the turn lock while /cancel reads, authorizes, and
 	// cancels the agent task.
-	if t.Submission == nil && cmd == "/cancel" {
+	if !formCallback && t.Submission == nil && cmd == "/cancel" {
 		return b.cancel(ctx, t, sink)
 	}
 
@@ -173,7 +175,7 @@ func (b *Bridge) prepare(ctx context.Context, t domain.Turn, sink domain.Sink, o
 		}
 
 		cmd := strings.ToLower(strings.TrimSpace(t.Text))
-		if t.Submission == nil && (cmd == "/new" || cmd == "/reset") {
+		if t.FormSubmission == nil && t.Submission == nil && (cmd == "/new" || cmd == "/reset") {
 			if owner := b.otherOwner(t, sess); owner != "" {
 				return sink.Notice(ctx, "Only "+owner+" can start a new conversation while their request is open.")
 			}
@@ -182,8 +184,8 @@ func (b *Bridge) prepare(ctx context.Context, t domain.Turn, sink domain.Sink, o
 				discarded = sess.Pending.TaskID
 			}
 			b.audit("new_conversation", t, "context", sess.ContextID, "discardedTask", discarded)
-			if sess.Pending != nil && sess.Pending.CardRef != "" {
-				_ = sink.Retire(ctx, sess.Pending.CardRef, "_This request was abandoned when a new conversation started._")
+			if ref := pendingCardRef(sess.Pending); ref != "" {
+				_ = sink.Retire(ctx, ref, "_This request was abandoned when a new conversation started._")
 			}
 			if err := b.o.Sessions.DeleteSession(ctx, t.SessionKey); err != nil {
 				return err
@@ -205,16 +207,42 @@ func (b *Bridge) cancel(ctx context.Context, t domain.Turn, sink domain.Sink) er
 		if err != nil {
 			return err
 		}
-		if sess == nil || sess.RunningTaskID == "" {
+		if sess == nil {
 			return sink.Notice(ctx, "There's nothing running to cancel.")
+		}
+		if b.formOtherOwner(t, sess) {
+			return sink.Notice(ctx, "Only "+nameOr(sess.Pending.RequesterName)+" can cancel this form request.")
 		}
 		if b.o.ApprovalPolicy == "requester" && sess.RunningBy != "" && sess.RunningBy != t.User.ID {
 			return sink.Notice(ctx, "Only "+nameOr(sess.RunningByName)+" can cancel the request they started.")
 		}
-		b.audit("cancel", t, "task", sess.RunningTaskID, "context", sess.ContextID, "startedBy", sess.RunningBy)
-		if err := b.o.Agent.Cancel(ctx, t.User, sess.RunningTaskID); err != nil {
+		form := sess.Pending != nil && sess.Pending.Kind == domain.PendingFormInput
+		taskID := sess.RunningTaskID
+		if taskID == "" && form {
+			taskID = sess.Pending.TaskID
+		}
+		if taskID == "" {
+			return sink.Notice(ctx, "There's nothing running to cancel.")
+		}
+		b.audit("cancel", t, "task", taskID, "context", sess.ContextID, "startedBy", sess.RunningBy)
+		if err := b.o.Agent.Cancel(ctx, t.User, taskID); err != nil {
 			_ = sink.Notice(ctx, "I couldn't cancel the running request.")
 			return fmt.Errorf("cancel task: %w", err)
+		}
+		if form {
+			// A cancelled paused task must not leave an actionable form behind.
+			// The state lock makes this write revision-checked against the session
+			// read above; a conflict is never overwritten with stale state.
+			cardRef := pendingCardRef(sess.Pending)
+			sess.Pending = nil
+			sess.RunningTaskID, sess.RunningBy, sess.RunningByName = "", "", ""
+			if err := b.o.Sessions.PutSession(ctx, t.SessionKey, sess); err != nil {
+				_ = sink.Notice(ctx, "The request was cancelled, but I couldn't save the conversation state.")
+				return fmt.Errorf("save cancelled form: %w", err)
+			}
+			if cardRef != "" {
+				_ = sink.Retire(ctx, cardRef, "_This request was cancelled._")
+			}
 		}
 		return sink.Notice(ctx, "Cancelling the running request…")
 	})
@@ -234,6 +262,11 @@ func (b *Bridge) audit(event string, t domain.Turn, attrs ...any) {
 // cannot wipe someone else's pending approval or running task. A pending request older than
 // ApprovalTTL no longer protects the chat, so an unanswered question cannot lock it.
 func (b *Bridge) otherOwner(t domain.Turn, sess *domain.Session) string {
+	if sess != nil && b.formOtherOwner(t, sess) {
+		if p := sess.Pending; p != nil {
+			return nameOr(p.RequesterName)
+		}
+	}
 	if b.o.ApprovalPolicy != "requester" {
 		return ""
 	}
@@ -248,7 +281,25 @@ func (b *Bridge) otherOwner(t domain.Turn, sess *domain.Session) string {
 }
 
 func (b *Bridge) mayAnswer(t domain.Turn, p *domain.Pending) bool {
+	if p != nil && p.Kind == domain.PendingFormInput {
+		return p.RequesterID != "" && p.RequesterID == t.User.ID
+	}
 	return b.o.ApprovalPolicy == "anyone" || p.RequesterID == "" || p.RequesterID == t.User.ID
+}
+
+// formOtherOwner reports whether an open form belongs to somebody else. Forms
+// always use their stored requester, independently of the kagent approval policy.
+func (b *Bridge) formOtherOwner(t domain.Turn, sess *domain.Session) bool {
+	if sess == nil || sess.Pending == nil || sess.Pending.Kind != domain.PendingFormInput {
+		return false
+	}
+	p := sess.Pending
+	if p.RequesterID != "" && p.RequesterID == t.User.ID {
+		return false
+	}
+	// A malformed form fails closed rather than becoming a way for another chat
+	// member to discard it. A normally expired form no longer protects the chat.
+	return p.Form == nil || p.Form.ExpiresAt.IsZero() || b.o.Now().Before(p.Form.ExpiresAt)
 }
 
 func nameOr(n string) string {

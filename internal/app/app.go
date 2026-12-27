@@ -163,6 +163,7 @@ func New(cfg *config.Config, o Options) (*Application, error) {
 					AILabel:        rc.AILabelEnabled(),
 					RequesterOnly:  rc.ApprovalPolicy == "requester" && !act.IsPersonal(),
 					Cards:          teams.CardPolicy{Enabled: rc.Agent.Cards.Enabled, AllowedHosts: rc.Agent.Cards.AllowedHosts},
+					InputForms:     rc.Agent.InputForms,
 					Logger:         routeLogger,
 				})
 			},
@@ -244,7 +245,7 @@ func agentOptions(cfg config.Agent, now func() time.Time) agent.Options {
 	return agent.Options{
 		CardURL: cfg.CardURL, Endpoint: endpoint, AllowCrossOriginInterfaces: cfg.AllowCrossOriginInterfaces,
 		CardRefreshInterval: cfg.CardRefreshInterval.Duration, Headers: cfg.Headers, IdentityHeaders: cfg.IdentityHeaders,
-		HITL: cfg.HITL, ServiceCredentials: cfg.Auth.Type == "bearer" || cfg.Auth.Type == "tokenFile" || cfg.Auth.Type == "oauth2ClientCredentials", Now: now,
+		HITL: cfg.HITL, InputForms: cfg.InputForms, ServiceCredentials: cfg.Auth.Type == "bearer" || cfg.Auth.Type == "tokenFile" || cfg.Auth.Type == "oauth2ClientCredentials", Now: now,
 	}
 }
 

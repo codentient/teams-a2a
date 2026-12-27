@@ -150,6 +150,21 @@ func TestNoRoutesIsValid(t *testing.T) {
 	}
 }
 
+func TestInputFormsAreDisabledByDefault(t *testing.T) {
+	c, err := Parse([]byte(minimal))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Routes[0].Agent.InputForms {
+		t.Fatal("input forms must be disabled by default")
+	}
+	agent := "auth: {type: tokenFile, tokenFile: /var/run/secrets/kagent/token}"
+	ok := strings.Replace(minimal, agent, agent+"\n      inputForms: true", 1)
+	if c, err := Parse([]byte(ok)); err != nil || !c.Routes[0].Agent.InputForms {
+		t.Fatalf("valid inputForms config rejected: %v", err)
+	}
+}
+
 func TestAgentCardsConfig(t *testing.T) {
 	c, err := Parse([]byte(minimal))
 	if err != nil {
