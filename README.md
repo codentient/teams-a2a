@@ -137,10 +137,13 @@ Server-level keys (`server`, `store`, `teams`) are documented inline in
 ## Development
 
 ```bash
+make arch-lint   # required final check for Go changes: package dependency architecture rules
 make test        # go vet + race tests (unit + end-to-end against fake Teams and a kagent-like agent)
 make image       # distroless image
 make smoke       # kind cluster smoke test of image + Helm chart
 ```
+
+Repository-local hooks in `hooks/`, `.omp/`, `.codex/`, and `.claude/` run `make arch-lint` at the end of turns when Go files change. Codex requires reviewing and trusting `.codex/hooks.json` with `/hooks`; omp may need a restart after changing its hook. A lint failure requests one continuation; CI remains the authoritative gate.
 
 ## Images
 
