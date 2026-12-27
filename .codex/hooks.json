@@ -1,0 +1,17 @@
+{
+  "description": "Run the repository architecture lint at the end of Codex turns.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash \"$(git rev-parse --show-toplevel)/hooks/arch-lint-stop.sh\"",
+            "timeout": 300,
+            "statusMessage": "Checking Go architecture boundaries"
+          }
+        ]
+      }
+    ]
+  }
+}

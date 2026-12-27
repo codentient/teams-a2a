@@ -1,0 +1,68 @@
+version: 3
+workdir: internal
+allow:
+  depOnAnyVendor: true
+  deepScan: false
+exclude:
+  - testagent
+  - testbot
+excludeFiles:
+  - "^.*_test\\.go$"
+components:
+  domain: { in: domain }
+  identity: { in: identity }
+  secret: { in: secret }
+  httpx: { in: httpx }
+  store: { in: store }
+  store_memory: { in: store/memory }
+  store_redis: { in: store/redis }
+  bridge: { in: bridge }
+  agent: { in: agent }
+  teams: { in: teams }
+  gateway: { in: gateway }
+  metrics: { in: metrics }
+  metrics_prometheus: { in: metrics/prometheus }
+  config: { in: config }
+  app: { in: app }
+deps:
+  domain:
+    mayDependOn:
+      - identity
+  store:
+    mayDependOn:
+      - domain
+  store_memory:
+    mayDependOn:
+      - domain
+      - store
+  store_redis:
+    mayDependOn:
+      - domain
+      - store
+  bridge:
+    mayDependOn:
+      - domain
+      - store
+  agent:
+    mayDependOn:
+      - domain
+      - httpx
+      - identity
+      - secret
+  teams:
+    mayDependOn:
+      - domain
+      - httpx
+      - secret
+  gateway:
+    mayDependOn:
+      - domain
+      - identity
+      - metrics
+      - store
+      - teams
+  metrics_prometheus:
+    mayDependOn:
+      - metrics
+  app:
+    anyProjectDeps: true
