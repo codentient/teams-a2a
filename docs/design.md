@@ -68,8 +68,63 @@
      and the next message continues the task.
    - `FAILED` / `REJECTED` / `CANCELED`: explained to the user.
    - Timeout: the gateway cancels the task.
-   - If the stream drops after the task id is known, the gateway polls `GetTask`. kagent persists
-     tasks, so the answer is not lost.
+  - If the stream drops after the task id is known, the gateway polls `GetTask`. kagent persists
+    tasks, so the answer is not lost.
+
+### Input forms: negotiation and rendering
+
+Input forms are a separate, opt-in pause path alongside kagent HITL:
+
+1. The Teams sink derives a per-chat input offer, including its controls, native and text
+   collection capabilities, and v1 limits. The agent adapter enables the extension only when the
+   route opts in, the cached Agent Card advertises the extension URI, and that offer is valid.
+   Missing prerequisites suppress the extension for the turn; no user or tenant metadata forwarding
+   is required.
+2. The adapter adds the extension to the outbound message and places the effective `offer` in the
+   namespaced metadata. A continuation carries `answer` instead of a new offer. Requests are decoded
+   only from negotiated `INPUT_REQUIRED` status messages; direct replies and history are not
+   actionable form sources. A valid kagent HITL request takes precedence, while a malformed
+   negotiated request is reported as unavailable rather than rendered partially.
+3. The bridge validates the complete definition against the effective offer and selects native or
+   single-field text collection. Teams renders gateway-owned inputs with generated `f0`, `f1`, …
+   field keys and decimal choice indices, and escapes agent labels as display text. Its submit action
+   contains only the gateway envelope:
+
+   ```json
+   {"teamsA2A":{"form":"v1","token":"<opaque-gateway-token>","action":"answer"}}
+   ```
+
+   The gateway maps those wire values back to stable field and choice IDs. Agent-supplied IDs,
+   labels, callback URLs, owner IDs, and task IDs do not become submission authorization.
+4. Existing sanitized agent cards and kagent HITL retain their separate paths. General input forms
+   do not grant tool approval, and a valid HITL request wins when both are present.
+
+### Input forms: persistence and continuation
+
+A pending form is durable, gateway-owned session state. It stores a cryptographically random token,
+the validated request, task and context IDs, requester ID, collection mode, 30-minute expiry,
+optional Teams card reference, and claim state. Submitted values are not retained in the session.
+
+1. Before exposing a prompt, the bridge validates the task, context, requester, and complete
+   definition, chooses native or single-field text collection, and commits pending state under the
+   session state lock with a revision check. If the write fails, no actionable prompt is published.
+   Delivery mode and card-reference updates use the same token and cannot overwrite a claim.
+2. Teams ingress derives route, chat, session, and requester from authenticated activity. The bridge
+   checks the requester, session scope, opaque token, current form, expiry, and exact field, choice,
+   and text constraints. Invalid submissions are not claimed or sent to the agent; `/new` invalidates
+   the form. A requester can correct an invalid answer while the unexpired form remains active.
+3. A valid answer is claimed before the A2A continuation is sent. The continuation uses the original
+   task and context IDs and stable field and choice IDs. Only the claim winner can continue; after
+   agent acceptance the pending form is cleared and the card is retired. Concurrent or redelivered
+   submissions therefore cannot start a second continuation.
+4. If native delivery and the text fallback both fail, the gateway invalidates the form, tells the
+   user, and requests cancellation of the paused task when its ID is known. If continuation delivery
+   is uncertain, the claimed form is not reopened or automatically replayed; the user is told to use
+   `/new`.
+5. Multi-replica recovery and second-replica submissions require shared session storage such as
+   Redis; memory-backed forms retain the existing memory durability limits. Upgrade all replicas
+   before enabling a route, and disable route opt-in to stop new forms while existing forms finish
+   or expire on compatible replicas.
 
 ## Security model
 
