@@ -4,7 +4,7 @@ on:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: coverage-${{ github.ref }}
   cancel-in-progress: true
@@ -38,5 +38,4 @@ jobs:
           version: v1.1.2
           race: "true"
           test_args: "-p 1"
-          commit: "true"
-          commit_message: "chore: update Go test report [skip ci]"
+          commit: "false"
