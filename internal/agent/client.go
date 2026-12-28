@@ -132,20 +132,29 @@ func (a *Agent) getCard(ctx context.Context) (*a2a.AgentCard, error) {
 // get creates a call-scoped client. The interceptor belongs to this client so the
 // explicit user cannot leak between concurrent turns through shared client state.
 func (a *Agent) get(ctx context.Context, user identity.User, activateHITL bool) (*a2aclient.Client, *a2a.AgentCard, error) {
+	client, card, _, err := a.getWithInputForms(ctx, user, activateHITL)
+	return client, card, err
+}
+
+// getWithInputForms makes one negotiation decision from the same cached card
+// used to construct the call. The returned offer is nil unless every prerequisite
+// for input forms is satisfied.
+func (a *Agent) getWithInputForms(ctx context.Context, user identity.User, activateHITL bool) (*a2aclient.Client, *a2a.AgentCard, *domain.InputOffer, error) {
 	card, err := a.getCard(ctx)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
+	offer, inputForms := a.inputFormsOffer(ctx, card)
 	client, err := a2aclient.NewFromCard(ctx, card,
 		a2aclient.WithJSONRPCTransport(a.hc),
 		a2aclient.WithRESTTransport(a.hc),
 		a2av0.WithJSONRPCTransport(a2av0.JSONRPCTransportConfig{Client: a.hc}),
-		a2aclient.WithCallInterceptors(&interceptor{agent: a, user: user, hitl: activateHITL && a.hitl(card)}),
+		a2aclient.WithCallInterceptors(&interceptor{agent: a, user: user, hitl: activateHITL && a.hitl(card), inputForms: inputForms}),
 	)
 	if err != nil {
-		return nil, nil, fmt.Errorf("create a2a client: %w", err)
+		return nil, nil, nil, fmt.Errorf("create a2a client: %w", err)
 	}
-	return client, card, nil
+	return client, card, offer, nil
 }
 
 func (a *Agent) fetchCard(ctx context.Context) (*a2a.AgentCard, error) {
@@ -176,9 +185,10 @@ func (a *Agent) neutralCard(card *a2a.AgentCard) *domain.AgentCard {
 		return nil
 	}
 	return &domain.AgentCard{
-		Name:      card.Name,
-		Streaming: card.Capabilities.Streaming,
-		HITL:      a.hitl(card),
+		Name:       card.Name,
+		Streaming:  card.Capabilities.Streaming,
+		HITL:       a.hitl(card),
+		InputForms: a.inputFormsAdvertised(card),
 	}
 }
 
@@ -230,12 +240,16 @@ func (a *Agent) Stream(ctx context.Context, user identity.User, msg *domain.Mess
 			yield(nil, err)
 			return
 		}
-		client, _, err := a.get(ctx, user, true)
+		client, _, offer, err := a.getWithInputForms(ctx, user, true)
 		if err != nil {
 			yield(nil, err)
 			return
 		}
 		defer func() { _ = client.Destroy() }()
+		if err := applyInputFormsOutbound(wire, msg, offer); err != nil {
+			yield(nil, err)
+			return
+		}
 		for event, err := range client.SendStreamingMessage(ctx, &a2a.SendMessageRequest{Message: wire}) {
 			if err != nil {
 				yield(nil, err)
@@ -246,6 +260,7 @@ func (a *Agent) Stream(ctx context.Context, user identity.User, msg *domain.Mess
 				yield(nil, err)
 				return
 			}
+			annotateInputFormsEvent(converted, offer)
 			if !yield(converted, nil) {
 				return
 			}
@@ -254,7 +269,7 @@ func (a *Agent) Stream(ctx context.Context, user identity.User, msg *domain.Mess
 }
 
 func (a *Agent) GetTask(ctx context.Context, user identity.User, id string) (*domain.Task, error) {
-	client, _, err := a.get(ctx, user, true)
+	client, _, offer, err := a.getWithInputForms(ctx, user, true)
 	if err != nil {
 		return nil, err
 	}
@@ -263,7 +278,9 @@ func (a *Agent) GetTask(ctx context.Context, user identity.User, id string) (*do
 	if err != nil {
 		return nil, err
 	}
-	return taskFromA2A(task), nil
+	converted := taskFromA2A(task)
+	annotateInputFormsTask(converted, offer)
+	return converted, nil
 }
 
 func (a *Agent) Cancel(ctx context.Context, user identity.User, id string) error {
@@ -278,9 +295,10 @@ func (a *Agent) Cancel(ctx context.Context, user identity.User, id string) error
 
 // interceptor attaches credentials, identity headers and extension activation to every call.
 type interceptor struct {
-	agent *Agent
-	user  identity.User
-	hitl  bool
+	agent      *Agent
+	user       identity.User
+	hitl       bool
+	inputForms bool
 }
 
 func (i *interceptor) Before(ctx context.Context, req *a2aclient.Request) (context.Context, any, error) {
@@ -308,6 +326,21 @@ func (i *interceptor) Before(ctx context.Context, req *a2aclient.Request) (conte
 	}
 	if i.hitl {
 		req.ServiceParams.Append(a2a.SvcParamExtensions, HITLExtensionURI)
+	}
+	if i.inputForms {
+		req.ServiceParams.Append(a2a.SvcParamExtensions, domain.InputFormsExtensionURI)
+	} else {
+		// A caller-supplied extension header must not activate forms when the
+		// route, card, or chat offer did not qualify for negotiation.
+		key := strings.ToLower(a2a.SvcParamExtensions)
+		extensions := slices.DeleteFunc(req.ServiceParams[key], func(uri string) bool {
+			return uri == domain.InputFormsExtensionURI
+		})
+		if len(extensions) == 0 {
+			delete(req.ServiceParams, key)
+		} else {
+			req.ServiceParams[key] = extensions
+		}
 	}
 	return ctx, nil, nil
 }

@@ -130,17 +130,32 @@ Example configs:
 | `agent.responseHeaderTimeout` | `2m` | How long to wait for the agent's first response byte. Raise it (up to `turnTimeout`) for agents that answer synchronously without streaming, such as Rufus. |
 | `agent.hitl` | `auto` | `always` for BYO-harness agents, whose cards don't declare the extension. |
 | `agent.cards` | off | `{enabled: true, allowedHosts: [docs.example.com, "*.example.org"]}` shows agent-supplied Adaptive Cards after sanitising: display elements only, images from `data:` URLs or allowed hosts, `Action.OpenUrl` to allowed hosts, `Action.ShowCard`; no buttons that send data or invoke the bot. Agent output is untrusted, so keep it off unless the agent needs it. |
+| `agent.inputForms` | `false` | Enables the versioned A2A input-form extension when the Agent Card advertises it and the current chat supports a validated collection path. See [the v1 wire contract](docs/extensions/input-forms-v1.md). |
 
 Server-level keys (`server`, `store`, `teams`) are documented inline in
 [internal/config/config.go](internal/config/config.go).
 
+## Agent input forms
+
+Set `agent.inputForms: true` on a route only after the agent implements and
+advertises [input forms v1](docs/extensions/input-forms-v1.md). Forms are requested
+only on an `INPUT_REQUIRED` task; validated answers resume the same task and
+context. The gateway persists a pending form before displaying it and owns all
+submission validation. Teams uses gateway-owned Adaptive Cards, with a validated
+single-field text fallback when needed. Existing agent cards and kagent HITL are
+unchanged. Disable the route setting to stop new forms while existing pending
+forms finish or expire.
+
 ## Development
 
 ```bash
+make arch-lint   # required final check for Go changes: package dependency architecture rules
 make test        # go vet + race tests (unit + end-to-end against fake Teams and a kagent-like agent)
 make image       # distroless image
 make smoke       # kind cluster smoke test of image + Helm chart
 ```
+
+Repository-local hooks in `hooks/`, `.omp/`, `.codex/`, and `.claude/` run `make arch-lint` at the end of turns when Go files change. Codex requires reviewing and trusting `.codex/hooks.json` with `/hooks`; omp may need a restart after changing its hook. A lint failure requests one continuation; CI remains the authoritative gate.
 
 ## Images
 

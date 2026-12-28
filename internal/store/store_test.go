@@ -120,6 +120,39 @@ func TestSessionRevisionConflict(t *testing.T) {
 	}
 }
 
+func TestPendingFormSessionRoundTrip(t *testing.T) {
+	for name, s := range stores(t) {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			defer s.Close()
+			expires := time.Date(2026, 12, 27, 21, 0, 0, 0, time.UTC)
+			in := &domain.Session{ContextID: "ctx-form", Pending: &domain.Pending{Kind: domain.PendingFormInput, TaskID: "task-1", ContextID: "ctx-form", RequesterID: "alice", CreatedAt: expires.Add(-time.Minute), Form: &domain.PendingForm{
+				Token: "secret-token", TaskID: "task-1", ContextID: "ctx-form", RequesterID: "alice", ExpiresAt: expires,
+				Collection: domain.InputCollectionNative, MaxTextBytes: domain.MaxInputFormTextBytes, CardRef: "card-1", Claimed: true,
+				Request: domain.InputFormRequest{ID: "request-1", Title: "Details", Fields: []domain.InputFormField{{ID: "environment", Label: "Environment", Type: domain.InputControlSingleChoice, Choices: []domain.InputFormChoice{{ID: "prod", Label: "Production"}}}}},
+			}}}
+			if err := s.PutSession(ctx, "form", in); err != nil {
+				t.Fatal(err)
+			}
+			got, err := s.GetSession(ctx, "form")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Pending == nil || got.Pending.Form == nil || got.Pending.Form.Token != "secret-token" || got.Pending.Form.Request.Fields[0].Choices[0].ID != "prod" || !got.Pending.Form.Claimed || got.Pending.Form.MaxTextBytes != domain.MaxInputFormTextBytes {
+				t.Fatalf("pending form did not round trip: %+v", got)
+			}
+			legacy := &domain.Session{ContextID: "legacy", Pending: &domain.Pending{Kind: domain.PendingInput, TaskID: "old", Nonce: "n"}}
+			if err := s.PutSession(ctx, "legacy", legacy); err != nil {
+				t.Fatal(err)
+			}
+			got, err = s.GetSession(ctx, "legacy")
+			if err != nil || got.Pending.Form != nil || got.Pending.Nonce != "n" {
+				t.Fatalf("legacy session changed during round trip: %+v %v", got, err)
+			}
+		})
+	}
+}
+
 func TestMemoryBoundsSessions(t *testing.T) {
 	m := memory.NewMemory(time.Hour, 2)
 	defer m.Close()

@@ -5,6 +5,8 @@ package teams
 import (
 	"encoding/json"
 	"strings"
+
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 // Activity is the subset of the Bot Framework Activity schema the gateway uses.
@@ -123,6 +125,45 @@ func AdaptiveCardActivity(card any) *Activity {
 		Type:        ActivityMessage,
 		Attachments: []Attachment{{ContentType: ContentTypeAdaptiveCard, Content: card}},
 	}
+}
+
+// ParseFormSubmission recognizes only the versioned general-form submit envelope.
+// HITL envelopes use nonce/owner metadata and do not have this version discriminator.
+func ParseFormSubmission(a *Activity) (*domain.FormSubmission, bool) {
+	if a == nil || len(a.Value) == 0 {
+		return nil, false
+	}
+	var value map[string]json.RawMessage
+	if json.Unmarshal(a.Value, &value) != nil {
+		return nil, false
+	}
+	rawEnvelope, ok := value[submitKey]
+	if !ok {
+		return nil, false
+	}
+	var envelope map[string]json.RawMessage
+	if json.Unmarshal(rawEnvelope, &envelope) != nil || len(envelope) != 3 {
+		return nil, false
+	}
+	var version, token, action string
+	if json.Unmarshal(envelope["form"], &version) != nil ||
+		json.Unmarshal(envelope["token"], &token) != nil ||
+		json.Unmarshal(envelope["action"], &action) != nil ||
+		version != domain.InputFormVersion || action != "answer" || token == "" {
+		return nil, false
+	}
+	values := make(map[string]string, len(value)-1)
+	for key, raw := range value {
+		if key == submitKey {
+			continue
+		}
+		var v string
+		if json.Unmarshal(raw, &v) != nil {
+			return nil, false
+		}
+		values[key] = v
+	}
+	return &domain.FormSubmission{Token: token, Values: values}, true
 }
 
 // aiGeneratedEntity labels a message as AI generated in the Teams client.
