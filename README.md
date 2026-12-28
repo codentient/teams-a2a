@@ -137,14 +137,45 @@ Server-level keys (`server`, `store`, `teams`) are documented inline in
 
 ## Agent input forms
 
-Set `agent.inputForms: true` on a route only after the agent implements and
-advertises [input forms v1](docs/extensions/input-forms-v1.md). Forms are requested
-only on an `INPUT_REQUIRED` task; validated answers resume the same task and
-context. The gateway persists a pending form before displaying it and owns all
-submission validation. Teams uses gateway-owned Adaptive Cards, with a validated
-single-field text fallback when needed. Existing agent cards and kagent HITL are
-unchanged. Disable the route setting to stop new forms while existing pending
-forms finish or expire.
+Input forms are disabled by default. Set `agent.inputForms: true` on a route only
+after the agent implements and advertises
+[input forms v1](docs/extensions/input-forms-v1.md). The gateway enables the
+extension only when the route setting is enabled, the Agent Card advertises the
+extension URI, and the current chat has a usable native or text collection path.
+Forms are requested only while a task is `INPUT_REQUIRED`; a completed reply does
+not create a form.
+
+Teams renders supported forms as gateway-owned Adaptive Cards. Native controls
+support text and single-choice fields. If native rendering is unavailable, a
+single-field form can use a validated text fallback: bounded text or one exact
+choice number. Multi-field forms require native controls. Only the person who
+started the request can answer, and a form expires after 30 minutes.
+
+A valid answer resumes the same task and context. Existing agent cards and
+kagent HITL are unchanged, and a form cannot approve a tool.
+
+### Teams submission behavior
+
+- A valid submission resumes the paused task. After the agent accepts the answer,
+  the gateway retires the form so its card cannot be submitted again.
+- For the requester, an invalid, unknown, or out-of-bounds answer is rejected
+  without continuing the task. The form remains open for a corrected submission
+  until it expires or is replaced.
+- An expired or replaced form cannot continue the task. Use `/new` to start a new
+  conversation.
+- Duplicate or replayed submissions do not start another continuation. If
+  delivery cannot be confirmed, the gateway does not automatically replay the
+  answer; use `/new` to start again.
+- If a form is malformed, cannot be collected in the current chat, or cannot be
+  delivered through native controls or the text fallback, the gateway reports
+  that it cannot collect the input and attempts to cancel the paused task. Use
+  `/new` to start again.
+
+### Rollout
+
+To stop new forms, disable `agent.inputForms`; existing pending forms can finish
+or expire while compatible replicas remain available. Use shared session
+storage, such as Redis, when running multiple replicas.
 
 ## Development
 
