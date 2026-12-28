@@ -53,6 +53,7 @@ type Validator struct {
 	channels    []string
 	httpClient  *http.Client
 	now         func() time.Time
+	after       func(time.Duration) <-chan time.Time
 
 	mu          sync.RWMutex
 	keys        map[string]*signingKey
@@ -74,8 +75,12 @@ const (
 	minRefetchInterval = 5 * time.Minute
 )
 
-func NewValidator(metadataURL, issuer string, appIDs, channels []string, httpClient *http.Client) *Validator {
+func NewValidator(metadataURL, issuer string, appIDs, channels []string, httpClient *http.Client, clock ...func() time.Time) *Validator {
 	httpClient = httpx.NoRedirects(httpClient)
+	now := time.Now
+	if len(clock) > 0 && clock[0] != nil {
+		now = clock[0]
+	}
 	aud := make(map[string]string, len(appIDs))
 	for _, id := range appIDs {
 		aud[strings.ToLower(id)] = id
@@ -86,7 +91,8 @@ func NewValidator(metadataURL, issuer string, appIDs, channels []string, httpCli
 		audiences:   aud,
 		channels:    channels,
 		httpClient:  httpClient,
-		now:         time.Now,
+		now:         now,
+		after:       time.After,
 		keys:        map[string]*signingKey{},
 	}
 }
@@ -220,6 +226,13 @@ func (v *Validator) StartBackgroundRefresh(ctx context.Context, onError func(err
 	go v.refreshLoop(ctx, keyRefreshInterval, time.Minute)
 }
 
+func (v *Validator) afterFunc() func(time.Duration) <-chan time.Time {
+	if v.after == nil {
+		return time.After
+	}
+	return v.after
+}
+
 func (v *Validator) refreshLoop(ctx context.Context, every, retry time.Duration) {
 	wait := jitter(every)
 	backoff := retry
@@ -227,7 +240,7 @@ func (v *Validator) refreshLoop(ctx context.Context, every, retry time.Duration)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(wait):
+		case <-v.afterFunc()(wait):
 		}
 		if err := v.Refresh(ctx); err != nil {
 			if v.onRefreshError != nil {

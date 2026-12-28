@@ -8,7 +8,7 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/a2aproject/a2a-go/v2/a2a"
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 const (
@@ -20,30 +20,15 @@ const (
 	maxImageBytes = 1 << 20
 )
 
-// Image is an inline image produced by the agent.
-type Image struct {
-	MediaType string
-	Name      string
-	DataURL   string
-}
-
-// Reply is a channel-neutral final answer.
-type Reply struct {
-	Text    string
-	Cards   []any
-	Images  []Image
-	IsError bool
-}
-
 // artifactBuf holds one artifact. Streamed text chunks are appended to tail (a builder, so a
 // long answer costs linear time) and become a part only when a non-text part follows or the
 // parts are read (security review L2).
 type artifactBuf struct {
-	id       a2a.ArtifactID
-	parts    []*a2a.Part
+	id       domain.ArtifactID
+	parts    domain.ContentParts
 	tail     *strings.Builder
-	tailTmpl *a2a.Part // the first chunk of the trailing text, whose metadata it keeps
-	bytes    int       // text bytes held, for the answer size limit
+	tailTmpl *domain.Part // the first chunk of the trailing text, whose metadata it keeps
+	bytes    int          // text bytes held, for the answer size limit
 }
 
 func (b *artifactBuf) flush() {
@@ -51,30 +36,30 @@ func (b *artifactBuf) flush() {
 		return
 	}
 	merged := *b.tailTmpl
-	merged.Content = a2a.Text(b.tail.String())
+	merged.Content = domain.Text(b.tail.String())
 	b.parts = append(b.parts, &merged)
 	b.tail, b.tailTmpl = nil, nil
 }
 
 // all returns the parts including the trailing text, without changing the buffer.
-func (b *artifactBuf) all() []*a2a.Part {
+func (b *artifactBuf) all() domain.ContentParts {
 	if b.tail == nil {
 		return b.parts
 	}
 	merged := *b.tailTmpl
-	merged.Content = a2a.Text(b.tail.String())
+	merged.Content = domain.Text(b.tail.String())
 	return append(b.parts[:len(b.parts):len(b.parts)], &merged)
 }
 
-// accumulator folds a stream of A2A events into the latest view of a turn.
+// accumulator folds a stream of domain events into the latest view of a turn.
 type accumulator struct {
 	taskID    string
 	contextID string
-	state     a2a.TaskState
-	status    *a2a.Message
-	direct    *a2a.Message
-	order     []a2a.ArtifactID
-	artifacts map[a2a.ArtifactID]*artifactBuf
+	state     domain.TaskState
+	status    *domain.Message
+	direct    *domain.Message
+	order     []domain.ArtifactID
+	artifacts map[domain.ArtifactID]*artifactBuf
 	// version changes whenever the visible text may have changed, so a stream of chunks does
 	// not need the full text rebuilt per event to know.
 	version int
@@ -83,7 +68,7 @@ type accumulator struct {
 }
 
 func newAccumulator() *accumulator {
-	return &accumulator{artifacts: map[a2a.ArtifactID]*artifactBuf{}}
+	return &accumulator{artifacts: map[domain.ArtifactID]*artifactBuf{}}
 }
 
 // update describes what changed after applying one event.
@@ -92,7 +77,7 @@ type update struct {
 	progress    []string
 }
 
-func toolActivity(p *a2a.Part) (kind, name string, ok bool) {
+func toolActivity(p *domain.Part) (kind, name string, ok bool) {
 	kind, _ = p.Metadata[partTypeKey].(string)
 	if kind == "" {
 		kind, _ = p.Metadata[adkTypeKey].(string)
@@ -106,13 +91,13 @@ func toolActivity(p *a2a.Part) (kind, name string, ok bool) {
 	return kind, name, true
 }
 
-func isThought(p *a2a.Part) bool {
+func isThought(p *domain.Part) bool {
 	v, _ := p.Metadata[thoughtKey].(bool)
 	return v
 }
 
 // progressFrom turns tool activity and status chatter into short informative lines.
-func progressFrom(parts []*a2a.Part) []string {
+func progressFrom(parts domain.ContentParts) []string {
 	var out []string
 	for _, p := range parts {
 		if kind, name, ok := toolActivity(p); ok {
@@ -139,35 +124,35 @@ func progressFrom(parts []*a2a.Part) []string {
 	return out
 }
 
-func (a *accumulator) apply(ev a2a.Event) update {
+func (a *accumulator) apply(ev domain.Event) update {
 	var u update
 	before := a.version
 	switch e := ev.(type) {
-	case *a2a.Message:
+	case *domain.Message:
 		a.version++
 		a.direct = e
 		if e.ContextID != "" {
 			a.contextID = e.ContextID
 		}
-		a.state = a2a.TaskStateCompleted
-	case *a2a.Task:
+		a.state = domain.TaskStateCompleted
+	case *domain.Task:
 		a.applyTask(e)
-	case *a2a.TaskStatusUpdateEvent:
+	case *domain.TaskStatusUpdateEvent:
 		a.taskID, a.contextID = string(e.TaskID), e.ContextID
-		if e.Status.State == a2a.TaskStateCompleted {
+		if e.Status.State == domain.TaskStateCompleted {
 			a.version++ // the status message can become the answer
 		}
 		a.state = e.Status.State
 		a.status = e.Status.Message
-		if e.Status.State == a2a.TaskStateWorking && e.Status.Message != nil {
+		if e.Status.State == domain.TaskStateWorking && e.Status.Message != nil {
 			u.progress = progressFrom(e.Status.Message.Parts)
 		}
-	case *a2a.TaskArtifactUpdateEvent:
+	case *domain.TaskArtifactUpdateEvent:
 		a.taskID, a.contextID = string(e.TaskID), e.ContextID
 		if e.Artifact != nil {
 			for _, p := range e.Artifact.Parts {
 				if _, _, ok := toolActivity(p); ok || isThought(p) {
-					u.progress = append(u.progress, progressFrom([]*a2a.Part{p})...)
+					u.progress = append(u.progress, progressFrom(domain.ContentParts{p})...)
 				}
 			}
 			a.applyArtifact(e.Artifact, e.Append)
@@ -177,20 +162,20 @@ func (a *accumulator) apply(ev a2a.Event) update {
 	return u
 }
 
-func (a *accumulator) applyTask(t *a2a.Task) {
+func (a *accumulator) applyTask(t *domain.Task) {
 	a.version++
 	a.taskID, a.contextID = string(t.ID), t.ContextID
 	a.state = t.Status.State
 	a.status = t.Status.Message
 	if len(t.Artifacts) > 0 {
-		a.order, a.artifacts, a.size = nil, map[a2a.ArtifactID]*artifactBuf{}, 0
+		a.order, a.artifacts, a.size = nil, map[domain.ArtifactID]*artifactBuf{}, 0
 		for _, art := range t.Artifacts {
 			a.applyArtifact(art, false)
 		}
 	}
 }
 
-func (a *accumulator) applyArtifact(art *a2a.Artifact, appendParts bool) {
+func (a *accumulator) applyArtifact(art *domain.Artifact, appendParts bool) {
 	buf, ok := a.artifacts[art.ID]
 	if !ok {
 		buf = &artifactBuf{id: art.ID}
@@ -224,21 +209,21 @@ func (a *accumulator) applyArtifact(art *a2a.Artifact, appendParts bool) {
 }
 
 // outputParts are the parts that make up the user-visible answer.
-func (a *accumulator) outputParts() []*a2a.Part {
-	var parts []*a2a.Part
+func (a *accumulator) outputParts() domain.ContentParts {
+	var parts domain.ContentParts
 	for _, id := range a.order {
 		parts = append(parts, a.artifacts[id].all()...)
 	}
 	if len(parts) == 0 && a.direct != nil {
 		parts = a.direct.Parts
 	}
-	if len(parts) == 0 && a.state == a2a.TaskStateCompleted && a.status != nil {
+	if len(parts) == 0 && a.state == domain.TaskStateCompleted && a.status != nil {
 		parts = a.status.Parts
 	}
 	return parts
 }
 
-func visible(p *a2a.Part) bool {
+func visible(p *domain.Part) bool {
 	if _, _, ok := toolActivity(p); ok {
 		return false
 	}
@@ -276,19 +261,19 @@ func (a *accumulator) statusText() string {
 }
 
 // reply renders the complete answer, including non-text parts.
-func (a *accumulator) reply() Reply {
-	var r Reply
+func (a *accumulator) reply() domain.Reply {
+	var r domain.Reply
 	var text []string
 	for _, p := range a.outputParts() {
 		if !visible(p) {
 			continue
 		}
 		switch c := p.Content.(type) {
-		case a2a.Text:
+		case domain.Text:
 			if s := string(c); strings.TrimSpace(s) != "" {
 				text = append(text, s)
 			}
-		case a2a.Data:
+		case domain.Data:
 			if p.MediaType == adaptiveCard {
 				r.Cards = append(r.Cards, c.Value)
 				continue
@@ -297,7 +282,7 @@ func (a *accumulator) reply() Reply {
 			if err == nil {
 				text = append(text, "```json\n"+truncate(string(b), maxDataRender)+"\n```")
 			}
-		case a2a.URL:
+		case domain.URL:
 			if u, err := url.Parse(string(c)); err == nil && u.Scheme == "https" {
 				label := p.Filename
 				if label == "" {
@@ -305,9 +290,9 @@ func (a *accumulator) reply() Reply {
 				}
 				text = append(text, fmt.Sprintf("[%s](%s)", escapeLinkText(label), u.String()))
 			}
-		case a2a.Raw:
+		case domain.Raw:
 			if mt, ok := safeImage(p.MediaType, c); ok {
-				r.Images = append(r.Images, Image{
+				r.Images = append(r.Images, domain.Image{
 					MediaType: mt,
 					Name:      p.Filename,
 					DataURL:   "data:" + mt + ";base64," + base64.StdEncoding.EncodeToString(c),

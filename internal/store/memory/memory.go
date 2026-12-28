@@ -1,17 +1,22 @@
-package store
+// Package memory provides an in-process storage adapter.
+package memory
 
 import (
 	"context"
 	"encoding/json"
 	"sync"
 	"time"
+
+	"github.com/codentient/teams-a2a/internal/domain"
+	"github.com/codentient/teams-a2a/internal/store"
 )
 
-// Memory is an in-process Store. It is correct only for a single replica.
+// Memory is an in-process storage adapter. It is correct only for a single replica.
 type Memory struct {
 	ttl         time.Duration
 	maxSessions int
 	now         func() time.Time
+	after       func(time.Duration) <-chan time.Time
 
 	mu       sync.Mutex
 	sessions map[string]memEntry
@@ -31,11 +36,16 @@ type memLock struct {
 	expires time.Time
 }
 
-func NewMemory(sessionTTL time.Duration, maxSessions int) *Memory {
+func NewMemory(sessionTTL time.Duration, maxSessions int, clock ...func() time.Time) *Memory {
+	now := time.Now
+	if len(clock) > 0 && clock[0] != nil {
+		now = clock[0]
+	}
 	m := &Memory{
 		ttl:         sessionTTL,
 		maxSessions: maxSessions,
-		now:         time.Now,
+		now:         now,
+		after:       time.After,
 		sessions:    map[string]memEntry{},
 		seen:        map[string]time.Time{},
 		locks:       map[string]memLock{},
@@ -45,14 +55,19 @@ func NewMemory(sessionTTL time.Duration, maxSessions int) *Memory {
 	return m
 }
 
+func (m *Memory) afterFunc() func(time.Duration) <-chan time.Time {
+	if m.after == nil {
+		return time.After
+	}
+	return m.after
+}
+
 func (m *Memory) janitor() {
-	t := time.NewTicker(time.Minute)
-	defer t.Stop()
 	for {
 		select {
 		case <-m.stop:
 			return
-		case <-t.C:
+		case <-m.afterFunc()(time.Minute):
 			m.sweep()
 		}
 	}
@@ -79,32 +94,57 @@ func (m *Memory) sweep() {
 	}
 }
 
-func (m *Memory) GetSession(_ context.Context, key string) (*Session, error) {
+func (m *Memory) GetSession(_ context.Context, key string) (*domain.Session, error) {
 	m.mu.Lock()
 	e, ok := m.sessions[key]
 	m.mu.Unlock()
 	if !ok || m.now().After(e.expires) {
 		return nil, nil
 	}
-	var s Session
+	var s domain.Session
 	if err := json.Unmarshal(e.data, &s); err != nil {
 		return nil, err
 	}
 	return &s, nil
 }
 
-func (m *Memory) PutSession(_ context.Context, key string, s *Session) error {
-	s.UpdatedAt = m.now()
-	b, err := json.Marshal(s)
+func (m *Memory) PutSession(_ context.Context, key string, s *domain.Session) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	now := m.now()
+	e, exists := m.sessions[key]
+	if exists && now.After(e.expires) {
+		delete(m.sessions, key)
+		exists = false
+	}
+
+	var revision uint64
+	if exists {
+		var current domain.Session
+		if err := json.Unmarshal(e.data, &current); err != nil {
+			return err
+		}
+		revision = current.Revision
+	}
+	if s.Revision != revision {
+		return store.ErrSessionConflict
+	}
+
+	if !exists && len(m.sessions) >= m.maxSessions {
+		m.evictOldestLocked()
+	}
+
+	next := *s
+	next.Revision = revision + 1
+	next.UpdatedAt = now
+	b, err := json.Marshal(&next)
 	if err != nil {
 		return err
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if _, exists := m.sessions[key]; !exists && len(m.sessions) >= m.maxSessions {
-		m.evictOldestLocked()
-	}
-	m.sessions[key] = memEntry{data: b, expires: m.now().Add(m.ttl)}
+	m.sessions[key] = memEntry{data: b, expires: now.Add(m.ttl)}
+	s.Revision = next.Revision
+	s.UpdatedAt = next.UpdatedAt
 	return nil
 }
 

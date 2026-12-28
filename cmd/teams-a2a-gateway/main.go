@@ -15,10 +15,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/codentient/teams-a2a/internal/app"
 	"github.com/codentient/teams-a2a/internal/config"
-	"github.com/codentient/teams-a2a/internal/gateway"
-	"github.com/codentient/teams-a2a/internal/metrics"
-	"github.com/codentient/teams-a2a/internal/store"
 )
 
 var version = "dev"
@@ -49,25 +47,6 @@ func run() error {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 
-	var st store.Store
-	switch cfg.Store.Type {
-	case "redis":
-		password := ""
-		if cfg.Store.Redis.Password.IsSet() {
-			if password, err = cfg.Store.Redis.Password.Resolve(); err != nil {
-				return fmt.Errorf("redis password: %w", err)
-			}
-		}
-		st = store.NewRedis(store.RedisOptions{
-			Address: cfg.Store.Redis.Address, Username: cfg.Store.Redis.Username, Password: password,
-			DB: cfg.Store.Redis.DB, TLS: cfg.Store.Redis.TLS, KeyPrefix: cfg.Store.Redis.KeyPrefix,
-			SessionTTL: cfg.Store.SessionTTL.Duration,
-		})
-	default:
-		st = store.NewMemory(cfg.Store.SessionTTL.Duration, cfg.Store.MaxSessions)
-	}
-	defer st.Close()
-
 	transport := &http.Transport{
 		Proxy:                 http.ProxyFromEnvironment,
 		DialContext:           (&net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
@@ -84,11 +63,14 @@ func run() error {
 	// every call is bounded by the turn context instead.
 	agentClient := &http.Client{Transport: transport}
 
-	m := metrics.New()
-	srv, err := gateway.New(cfg, gateway.Deps{Store: st, Metrics: m, Logger: log, HTTPClient: httpClient, AgentHTTPClient: agentClient, Version: version})
+	application, err := app.New(cfg, app.Options{
+		Logger: log, HTTPClient: httpClient, AgentHTTPClient: agentClient, Version: version,
+	})
 	if err != nil {
 		return err
 	}
+	defer application.Close()
+	srv := application.Server
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

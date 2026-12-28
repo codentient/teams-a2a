@@ -12,6 +12,7 @@ import (
 type userLimiter struct {
 	limit rate.Limit
 	burst int
+	now   func() time.Time
 
 	mu      sync.Mutex
 	buckets map[string]*bucket
@@ -23,12 +24,23 @@ type bucket struct {
 	seen time.Time
 }
 
-func newUserLimiter(perMinute float64, burst int) *userLimiter {
-	return &userLimiter{limit: rate.Limit(perMinute / 60), burst: burst, buckets: map[string]*bucket{}}
+func newUserLimiter(perMinute float64, burst int, clock ...func() time.Time) *userLimiter {
+	now := time.Now
+	if len(clock) > 0 && clock[0] != nil {
+		now = clock[0]
+	}
+	return &userLimiter{limit: rate.Limit(perMinute / 60), burst: burst, now: now, buckets: map[string]*bucket{}}
+}
+
+func (u *userLimiter) currentTime() time.Time {
+	if u.now == nil {
+		return time.Now()
+	}
+	return u.now()
 }
 
 func (u *userLimiter) Allow(user string) bool {
-	now := time.Now()
+	now := u.currentTime()
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if now.Sub(u.sweep) > 10*time.Minute {

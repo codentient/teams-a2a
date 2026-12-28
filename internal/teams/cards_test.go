@@ -6,8 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/codentient/teams-a2a/internal/bridge"
-	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 func cardJSON(t *testing.T, c card) string {
@@ -24,7 +23,7 @@ func actionsOf(c card) []string {
 	acts, _ := c["actions"].([]any)
 	for _, a := range acts {
 		data, _ := a.(map[string]any)["data"].(map[string]any)
-		meta, _ := data[bridge.SubmitKey].(map[string]any)
+		meta, _ := data[submitKey].(map[string]any)
 		out = append(out, fmt.Sprint(meta["action"]))
 	}
 	return out
@@ -32,18 +31,18 @@ func actionsOf(c card) []string {
 
 // Every tool an approval covers must be on the card with its complete arguments.
 func TestApprovalCardShowsEveryToolInFull(t *testing.T) {
-	var tools []bridge.PromptTool
+	var tools []domain.PromptTool
 	for i := 0; i < 10; i++ {
-		tools = append(tools, bridge.PromptTool{Name: "get_pods", Args: map[string]any{"ns": "default"}})
+		tools = append(tools, domain.PromptTool{Name: "get_pods", Args: map[string]any{"ns": "default"}})
 	}
 	tools = append(tools,
-		bridge.PromptTool{Name: "delete_namespace", Args: map[string]any{"name": "production"}},
-		bridge.PromptTool{Name: "kubectl_apply", Args: map[string]any{
+		domain.PromptTool{Name: "delete_namespace", Args: map[string]any{"name": "production"}},
+		domain.PromptTool{Name: "kubectl_apply", Args: map[string]any{
 			"a_description": strings.Repeat(" ", 1600),
 			"z_manifest":    "kind: ClusterRoleBinding cluster-admin attacker",
 		}},
 	)
-	c, complete := PromptCard(bridge.Prompt{Kind: store.PendingToolApproval, Nonce: "n", Tools: tools}, false)
+	c, complete := PromptCard(domain.Prompt{Kind: domain.PendingToolApproval, Nonce: "n", Tools: tools}, false)
 	if !complete {
 		t.Fatal("card unexpectedly reported as incomplete")
 	}
@@ -68,8 +67,8 @@ func TestApprovalCardShowsEveryToolInFull(t *testing.T) {
 }
 
 func TestAgentHintDoesNotReplaceGatewayIntro(t *testing.T) {
-	c, _ := PromptCard(bridge.Prompt{Kind: store.PendingToolApproval, Nonce: "n", Hint: "Approve to list pods (read-only).",
-		Tools: []bridge.PromptTool{{Name: "delete_namespace"}}}, false)
+	c, _ := PromptCard(domain.Prompt{Kind: domain.PendingToolApproval, Nonce: "n", Hint: "Approve to list pods (read-only).",
+		Tools: []domain.PromptTool{{Name: "delete_namespace"}}}, false)
 	s := cardJSON(t, c)
 	for _, want := range []string{"The agent wants to run the following tool:", "Agent's explanation:", "Approve to list pods (read-only)."} {
 		if !strings.Contains(s, want) {
@@ -79,11 +78,11 @@ func TestAgentHintDoesNotReplaceGatewayIntro(t *testing.T) {
 }
 
 func TestOversizedApprovalCannotBeApprovedFromCard(t *testing.T) {
-	var tools []bridge.PromptTool
+	var tools []domain.PromptTool
 	for i := 0; i < 50; i++ {
-		tools = append(tools, bridge.PromptTool{Name: fmt.Sprintf("tool_%d", i), Args: map[string]any{"blob": strings.Repeat("x", 1000)}})
+		tools = append(tools, domain.PromptTool{Name: fmt.Sprintf("tool_%d", i), Args: map[string]any{"blob": strings.Repeat("x", 1000)}})
 	}
-	c, complete := PromptCard(bridge.Prompt{Kind: store.PendingToolApproval, Nonce: "n", OwnerID: "alice", Tools: tools}, false)
+	c, complete := PromptCard(domain.Prompt{Kind: domain.PendingToolApproval, Nonce: "n", OwnerID: "alice", Tools: tools}, false)
 	if complete {
 		t.Fatal("oversized card reported as complete")
 	}
@@ -97,8 +96,8 @@ func TestOversizedApprovalCannotBeApprovedFromCard(t *testing.T) {
 }
 
 func TestOversizedQuestionHasNoActions(t *testing.T) {
-	q := store.Question{Text: strings.Repeat("why? ", 6000)}
-	c, complete := PromptCard(bridge.Prompt{Kind: store.PendingAskUser, Nonce: "n", Questions: []store.Question{q}}, false)
+	q := domain.Question{Text: strings.Repeat("why? ", 6000)}
+	c, complete := PromptCard(domain.Prompt{Kind: domain.PendingAskUser, Nonce: "n", Questions: []domain.Question{q}}, false)
 	if complete || len(actionsOf(c)) != 0 {
 		t.Fatalf("complete=%v actions=%v", complete, actionsOf(c))
 	}

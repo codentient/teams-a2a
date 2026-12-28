@@ -8,13 +8,12 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/codentient/teams-a2a/internal/config"
 	"github.com/codentient/teams-a2a/internal/httpx"
+	"github.com/codentient/teams-a2a/internal/secret"
 )
 
 // TokenSource returns a bearer token for outbound Bot Connector calls.
@@ -49,30 +48,45 @@ func (t *tokenResponse) lifetime(now time.Time) time.Duration {
 // cachingSource caches a token until shortly before it expires and collapses concurrent refreshes.
 type cachingSource struct {
 	fetch func(ctx context.Context) (string, time.Duration, error)
+	now   func() time.Time
 
 	mu     sync.Mutex
 	token  string
 	expiry time.Time
 }
 
+func (c *cachingSource) currentTime() time.Time {
+	if c.now == nil {
+		return time.Now()
+	}
+	return c.now()
+}
+
 func (c *cachingSource) Token(ctx context.Context) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.token != "" && time.Until(c.expiry) > 5*time.Minute {
+	if c.token != "" && c.expiry.Sub(c.currentTime()) > 5*time.Minute {
 		return c.token, nil
 	}
 	tok, ttl, err := c.fetch(ctx)
 	if err != nil {
-		if c.token != "" && time.Until(c.expiry) > 30*time.Second {
+		if c.token != "" && c.expiry.Sub(c.currentTime()) > 30*time.Second {
 			return c.token, nil // keep serving the still-valid token through an IdP blip
 		}
 		return "", err
 	}
-	c.token, c.expiry = tok, time.Now().Add(ttl)
+	c.token, c.expiry = tok, c.currentTime().Add(ttl)
 	return tok, nil
 }
 
-func postForm(ctx context.Context, hc *http.Client, endpoint string, form url.Values) (string, time.Duration, error) {
+func newCachingSource(fetch func(ctx context.Context) (string, time.Duration, error), now func() time.Time) *cachingSource {
+	if now == nil {
+		now = time.Now
+	}
+	return &cachingSource{fetch: fetch, now: now}
+}
+
+func postForm(ctx context.Context, hc *http.Client, endpoint string, form url.Values, now func() time.Time) (string, time.Duration, error) {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
@@ -80,10 +94,13 @@ func postForm(ctx context.Context, hc *http.Client, endpoint string, form url.Va
 		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	return doTokenRequest(hc, req)
+	return doTokenRequest(hc, req, now)
 }
 
-func doTokenRequest(hc *http.Client, req *http.Request) (string, time.Duration, error) {
+func doTokenRequest(hc *http.Client, req *http.Request, now func() time.Time) (string, time.Duration, error) {
+	if now == nil {
+		now = time.Now
+	}
 	resp, err := hc.Do(req)
 	if err != nil {
 		return "", 0, err
@@ -97,61 +114,71 @@ func doTokenRequest(hc *http.Client, req *http.Request) (string, time.Duration, 
 		// error_description never contains the secret; it helps diagnose misconfiguration.
 		return "", 0, fmt.Errorf("token endpoint status %d: %s %s", resp.StatusCode, tr.Error, tr.ErrorDesc)
 	}
-	return tr.AccessToken, tr.lifetime(time.Now()), nil
+	return tr.AccessToken, tr.lifetime(now()), nil
 }
 
 // NewTokenSource builds the outbound credential for a bot according to its auth type.
-func NewTokenSource(teamsCfg config.Teams, bot config.Bot, hc *http.Client) (TokenSource, error) {
+func NewTokenSource(options TokenOptions, resolver secret.Resolver, hc *http.Client) (TokenSource, error) {
 	hc = httpx.NoRedirects(hc)
-	tokenURL := strings.TrimRight(teamsCfg.LoginAuthority, "/") + "/" + url.PathEscape(bot.TenantID) + "/oauth2/v2.0/token"
-	scope := teamsCfg.ConnectorScope
-	switch bot.Auth.Type {
+	now := options.Now
+	if now == nil {
+		now = time.Now
+	}
+	tokenURL := strings.TrimRight(options.LoginAuthority, "/") + "/" + url.PathEscape(options.TenantID) + "/oauth2/v2.0/token"
+	scope := options.ConnectorScope
+	switch options.AuthType {
 	case "clientSecret":
-		secret := bot.Auth.ClientSecret
+		if resolver == nil {
+			return nil, errors.New("bot.auth.clientSecret: secret resolver is required")
+		}
+		ref := secret.Reference{}
+		if options.ClientSecret != nil {
+			ref = *options.ClientSecret
+		}
 		// Fail at startup on a missing env var or unmounted file; the value is re-read per fetch.
-		if _, err := secret.Resolve(); err != nil {
+		if _, err := resolver.Resolve(context.Background(), ref); err != nil {
 			return nil, fmt.Errorf("bot.auth.clientSecret: %w", err)
 		}
-		return &cachingSource{fetch: func(ctx context.Context) (string, time.Duration, error) {
-			s, err := secret.Resolve()
+		return newCachingSource(func(ctx context.Context) (string, time.Duration, error) {
+			s, err := resolver.Resolve(ctx, ref)
 			if err != nil {
 				return "", 0, err
 			}
 			return postForm(ctx, hc, tokenURL, url.Values{
 				"grant_type":    {"client_credentials"},
-				"client_id":     {bot.AppID},
+				"client_id":     {options.AppID},
 				"client_secret": {s},
 				"scope":         {scope},
-			})
-		}}, nil
+			}, now)
+		}, now), nil
 	case "workloadIdentity":
-		file := bot.Auth.FederatedTokenFile
-		if file == "" {
-			file = os.Getenv("AZURE_FEDERATED_TOKEN_FILE")
+		if resolver == nil {
+			return nil, errors.New("workloadIdentity: secret resolver is required")
 		}
+		file := options.FederatedTokenFile
 		if file == "" {
-			return nil, errors.New("workloadIdentity needs bot.auth.federatedTokenFile or AZURE_FEDERATED_TOKEN_FILE")
+			return nil, errors.New("workloadIdentity needs bot.auth.federatedTokenFile")
 		}
-		return &cachingSource{fetch: func(ctx context.Context) (string, time.Duration, error) {
-			assertion, err := os.ReadFile(file)
+		return newCachingSource(func(ctx context.Context) (string, time.Duration, error) {
+			assertion, err := resolver.Resolve(ctx, secret.Reference{File: file})
 			if err != nil {
 				return "", 0, fmt.Errorf("read federated token: %w", err)
 			}
 			return postForm(ctx, hc, tokenURL, url.Values{
 				"grant_type":            {"client_credentials"},
-				"client_id":             {bot.AppID},
+				"client_id":             {options.AppID},
 				"client_assertion_type": {"urn:ietf:params:oauth:client-assertion-type:jwt-bearer"},
-				"client_assertion":      {strings.TrimSpace(string(assertion))},
+				"client_assertion":      {assertion},
 				"scope":                 {scope},
-			})
-		}}, nil
+			}, now)
+		}, now), nil
 	case "managedIdentity":
-		clientID := bot.Auth.ManagedIdentityClientID
+		clientID := options.ManagedIdentityClientID
 		if clientID == "" {
-			clientID = bot.AppID
+			clientID = options.AppID
 		}
 		resource := strings.TrimSuffix(scope, "/.default")
-		return &cachingSource{fetch: func(ctx context.Context) (string, time.Duration, error) {
+		return newCachingSource(func(ctx context.Context) (string, time.Duration, error) {
 			ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			q := url.Values{"api-version": {"2018-02-01"}, "resource": {resource}, "client_id": {clientID}}
@@ -161,8 +188,8 @@ func NewTokenSource(teamsCfg config.Teams, bot config.Bot, hc *http.Client) (Tok
 				return "", 0, err
 			}
 			req.Header.Set("Metadata", "true")
-			return doTokenRequest(hc, req)
-		}}, nil
+			return doTokenRequest(hc, req, now)
+		}, now), nil
 	}
-	return nil, fmt.Errorf("unsupported bot auth type %q", bot.Auth.Type)
+	return nil, fmt.Errorf("unsupported bot auth type %q", options.AuthType)
 }

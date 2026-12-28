@@ -1,7 +1,6 @@
 package config
 
 import (
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -74,31 +73,58 @@ func TestDuplicateAppIDs(t *testing.T) {
 	}
 }
 
-func TestSecretRef(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "s")
-	if err := os.WriteFile(f, []byte("from-file\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("SECRET_X", "from-env")
+func TestSecretRefString(t *testing.T) {
 	for _, tc := range []struct {
+		name string
 		ref  SecretRef
 		want string
 	}{
-		{SecretRef{Value: "s3cr3t-val"}, "s3cr3t-val"},
-		{SecretRef{Env: "SECRET_X"}, "from-env"},
-		{SecretRef{File: f}, "from-file"},
+		{name: "inline", ref: SecretRef{Value: "s3cr3t-val"}, want: "<inline secret>"},
+		{name: "environment", ref: SecretRef{Env: "SECRET_X"}, want: "env:SECRET_X"},
+		{name: "file", ref: SecretRef{File: "/run/secret"}, want: "file:/run/secret"},
+		{name: "unset", ref: SecretRef{}, want: "<unset>"},
 	} {
-		got, err := tc.ref.Resolve()
-		if err != nil || got != tc.want {
-			t.Errorf("%v: got %q, %v", tc.ref, got, err)
-		}
-		if strings.Contains(tc.ref.String(), tc.want) && tc.ref.Value != "" {
-			t.Errorf("String() must not reveal the secret")
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.ref.String()
+			if got != tc.want {
+				t.Errorf("String() = %q, want %q", got, tc.want)
+			}
+			if tc.ref.Value != "" && strings.Contains(got, tc.ref.Value) {
+				t.Error("String() must not reveal the secret")
+			}
+		})
 	}
-	if _, err := (&SecretRef{Env: "NOPE_UNSET"}).Resolve(); err == nil {
-		t.Error("unset env must fail")
+}
+
+func TestSecretRefValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		ref     *SecretRef
+		set     bool
+		wantErr string
+	}{
+		{name: "nil", ref: nil, wantErr: "secret is required"},
+		{name: "unset", ref: &SecretRef{}, wantErr: "exactly one of value, env or file must be set"},
+		{name: "inline", ref: &SecretRef{Value: "value"}, set: true},
+		{name: "environment", ref: &SecretRef{Env: "SECRET_X"}, set: true},
+		{name: "file", ref: &SecretRef{File: "/run/secret"}, set: true},
+		{name: "multiple", ref: &SecretRef{Value: "value", Env: "SECRET_X"}, set: true, wantErr: "exactly one of value, env or file must be set"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.ref.IsSet(); got != tc.set {
+				t.Errorf("IsSet() = %v, want %v", got, tc.set)
+			}
+			err := tc.ref.validate("token")
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("validate() returned %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("validate() error = %v, want error containing %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 

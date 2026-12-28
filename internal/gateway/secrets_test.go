@@ -10,9 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codentient/teams-a2a/internal/app"
 	"github.com/codentient/teams-a2a/internal/config"
-	"github.com/codentient/teams-a2a/internal/gateway"
-	"github.com/codentient/teams-a2a/internal/store"
 )
 
 func secretFile(t *testing.T, v string) string {
@@ -60,11 +59,13 @@ routes:
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = gateway.New(cfg, gateway.Deps{
-		Store:      store.NewMemory(time.Hour, 10),
+	application, err := app.New(cfg, app.Options{
 		Logger:     slog.New(slog.NewTextHandler(io.Discard, nil)),
 		HTTPClient: http.DefaultClient,
 	})
+	if application != nil {
+		_ = application.Close()
+	}
 	if err == nil || !strings.Contains(err.Error(), "clientSecret") {
 		t.Fatalf("want a startup error about the client secret, got %v", err)
 	}

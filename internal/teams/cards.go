@@ -5,8 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
-	"github.com/codentient/teams-a2a/internal/bridge"
-	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 // maxCardBytes keeps a prompt card, plus the activity envelope around it, under the ~28 KB
@@ -14,6 +13,9 @@ import (
 const maxCardBytes = 24 << 10
 
 type card = map[string]any
+
+// submitKey is the wire key for gateway-owned Adaptive Card submissions.
+const submitKey = "teamsA2A"
 
 func newCard(body []any, actions []any) card {
 	c := card{
@@ -48,7 +50,7 @@ func submit(title, style, nonce, owner, action string) map[string]any {
 	a := map[string]any{
 		"type":  "Action.Submit",
 		"title": title,
-		"data":  map[string]any{bridge.SubmitKey: map[string]any{"nonce": nonce, "owner": owner, "action": action}},
+		"data":  map[string]any{submitKey: map[string]any{"nonce": nonce, "owner": owner, "action": action}},
 	}
 	if style != "" {
 		a["style"] = style
@@ -60,7 +62,7 @@ func submit(title, style, nonce, owner, action string) map[string]any {
 // the whole request. When the full card would not fit in a Teams message, a fallback card is
 // returned instead: it never offers Approve, because the person could not see everything an
 // approval would cover.
-func PromptCard(p bridge.Prompt, requesterOnly bool) (c card, complete bool) {
+func PromptCard(p domain.Prompt, requesterOnly bool) (c card, complete bool) {
 	full := fullPromptCard(p, requesterOnly)
 	if b, err := json.Marshal(full); err == nil && len(b) <= maxCardBytes {
 		return full, true
@@ -68,7 +70,7 @@ func PromptCard(p bridge.Prompt, requesterOnly bool) (c card, complete bool) {
 	return tooLargeCard(p), false
 }
 
-func fullPromptCard(p bridge.Prompt, requesterOnly bool) card {
+func fullPromptCard(p domain.Prompt, requesterOnly bool) card {
 	var body []any
 	var actions []any
 	who := ""
@@ -76,7 +78,7 @@ func fullPromptCard(p bridge.Prompt, requesterOnly bool) card {
 		who = fmt.Sprintf("Only %s can answer this.", p.RequesterName)
 	}
 	switch p.Kind {
-	case store.PendingToolApproval:
+	case domain.PendingToolApproval:
 		body = append(body, textBlock("Approval needed", heading))
 		intro := "The agent wants to run the following tool"
 		if len(p.Tools) > 1 {
@@ -104,7 +106,7 @@ func fullPromptCard(p bridge.Prompt, requesterOnly bool) card {
 			submit("Approve", "positive", p.Nonce, p.OwnerID, "approve"),
 			submit("Reject", "destructive", p.Nonce, p.OwnerID, "reject"),
 		}
-	case store.PendingAskUser:
+	case domain.PendingAskUser:
 		body = append(body, textBlock("The agent has a question", heading))
 		if p.Subagent != "" {
 			body = append(body, textBlock("Asked by sub-agent **"+p.Subagent+"**", subtle))
@@ -138,9 +140,9 @@ func fullPromptCard(p bridge.Prompt, requesterOnly bool) card {
 	return newCard(body, actions)
 }
 
-func tooLargeCard(p bridge.Prompt) card {
+func tooLargeCard(p domain.Prompt) card {
 	switch p.Kind {
-	case store.PendingToolApproval:
+	case domain.PendingToolApproval:
 		return newCard([]any{
 			textBlock("Approval needed", heading),
 			textBlock(fmt.Sprintf("The agent wants to run %d tool call(s), but the request is too large to show in Teams. "+

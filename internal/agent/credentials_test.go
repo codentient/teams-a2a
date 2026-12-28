@@ -17,7 +17,6 @@ import (
 
 	"github.com/golang-jwt/jwt/v5"
 
-	"github.com/codentient/teams-a2a/internal/config"
 	"github.com/codentient/teams-a2a/internal/identity"
 )
 
@@ -33,15 +32,18 @@ func writeKey(t *testing.T) string {
 }
 
 func TestUserJWTIsVerifiableWithPublishedJWKS(t *testing.T) {
-	cfg := &config.UserJWT{
+	cfg := UserJWTOptions{
 		Issuer: "https://teams-a2a.example", Audience: []string{"kagent"},
-		SigningKeyFile: writeKey(t), TTL: config.Duration{Duration: 5 * time.Minute}, Subject: "aadObjectId",
+		SigningKeyFile: writeKey(t), TTL: 5 * time.Minute, Subject: "aadObjectId",
 	}
 	s, err := NewUserJWTSigner(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	user := identity.User{ID: "oid-1", Name: "Alice", TenantID: "tid-1", ChannelUserID: "29:x"}
+	user := identity.User{ID: "oid-1", Name: "Alice", TenantID: "tid-1", Attributes: map[string]string{"teamsUserId": "29:x"}}
+	if user.Field("teamsUserId") != "29:x" {
+		t.Fatal("generic identity attribute was not returned")
+	}
 	authz, err := s.Authorization(context.Background(), user)
 	if err != nil {
 		t.Fatal(err)
@@ -79,7 +81,7 @@ func TestUserJWTIsVerifiableWithPublishedJWKS(t *testing.T) {
 }
 
 func TestPinInterfaces(t *testing.T) {
-	a := New(config.Agent{CardURL: "https://agents.example.com/agents/ns/a/.well-known/agent-card.json"}, noCredentials{}, nil)
+	a := New(Options{CardURL: "https://agents.example.com/agents/ns/a/.well-known/agent-card.json"}, noCredentials{}, nil)
 	card := cardWith("https://agents.example.com:443/agents/ns/a", "https://elsewhere.example.com/a2a", "http://agents.example.com/agents/ns/a")
 	pinned, err := a.pinInterfaces(card)
 	if err != nil {

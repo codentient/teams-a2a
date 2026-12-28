@@ -9,22 +9,32 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/codentient/teams-a2a/internal/bridge"
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 // maxMessageChars keeps each Teams message comfortably under the ~28 KB activity limit.
 const maxMessageChars = 20000
 
+// SinkConnector is the subset of the Bot Connector client used by Sink.
+// Member lookup and other gateway concerns intentionally remain outside this port.
+type SinkConnector interface {
+	SendToConversation(ctx context.Context, serviceURL, conversationID string, act *Activity) (string, error)
+	ReplyToActivity(ctx context.Context, serviceURL, conversationID, replyToID string, act *Activity) (string, error)
+	UpdateActivity(ctx context.Context, serviceURL, conversationID, activityID string, act *Activity) error
+}
+
 // SinkOptions configure one turn's rendering into a Teams conversation.
 type SinkOptions struct {
-	Connector      *Connector
+	Connector      SinkConnector
 	ServiceURL     string
 	ConversationID string
 	// ReplyToID is the inbound activity id; replies thread under it in channels.
 	ReplyToID string
 	// Stream enables native streaming (Teams supports it in 1:1 chats only).
-	Stream        bool
-	Interval      time.Duration
+	Stream   bool
+	Interval time.Duration
+	// Now returns the current time; tests can replace it to control throttling.
+	Now           func() time.Time
 	AILabel       bool
 	RequesterOnly bool
 	// Cards decides which agent-supplied Adaptive Cards are shown, and how they are sanitised.
@@ -32,7 +42,7 @@ type SinkOptions struct {
 	Logger *slog.Logger
 }
 
-// Sink implements bridge.Sink for Teams. Progress and Partial calls are coalesced and sent
+// Sink implements domain.Sink for Teams. Progress and Partial calls are coalesced and sent
 // from a background loop at most once per Interval, so a fast token stream never trips
 // Teams' streaming throttle and never blocks the A2A event stream.
 type Sink struct {
@@ -55,23 +65,27 @@ type Sink struct {
 	lastTyping  time.Time
 	bgCtx       context.Context
 	cancelBgCtx context.CancelFunc
+	after       func(time.Duration) <-chan time.Time
 }
 
-func NewSink(o SinkOptions) *Sink {
+func NewSink(ctx context.Context, o SinkOptions) *Sink {
 	if o.Logger == nil {
 		o.Logger = slog.Default()
 	}
 	if o.Interval < time.Second {
 		o.Interval = 1500 * time.Millisecond
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	if o.Now == nil {
+		o.Now = time.Now
+	}
+	ctx, cancel := context.WithCancel(ctx)
 	return &Sink{
 		o: o, wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}),
-		bgCtx: ctx, cancelBgCtx: cancel,
+		bgCtx: ctx, cancelBgCtx: cancel, after: time.After,
 	}
 }
 
-var _ bridge.Sink = (*Sink)(nil)
+var _ domain.Sink = (*Sink)(nil)
 
 func (s *Sink) kick() {
 	if !s.started {
@@ -107,19 +121,33 @@ func (s *Sink) Partial(full string) {
 	s.kick()
 }
 
+func (s *Sink) afterFunc() func(time.Duration) <-chan time.Time {
+	if s.after == nil {
+		return time.After
+	}
+	return s.after
+}
+
 func (s *Sink) loop() {
 	defer close(s.done)
 	for {
 		select {
 		case <-s.stop:
 			return
+		case <-s.bgCtx.Done():
+			return
 		case <-s.wake:
+			if s.bgCtx.Err() != nil {
+				return
+			}
 		}
 		s.flush()
 		select {
 		case <-s.stop:
 			return
-		case <-time.After(s.o.Interval):
+		case <-s.bgCtx.Done():
+			return
+		case <-s.afterFunc()(s.o.Interval):
 		}
 	}
 }
@@ -134,8 +162,9 @@ func (s *Sink) flush() {
 	if !s.o.Stream {
 		// No native streaming here (group chat or channel): a typing indicator is the
 		// only signal Teams offers. It lasts a few seconds, so refresh it while working.
-		if time.Since(s.lastTyping) >= 3*time.Second {
-			s.lastTyping = time.Now()
+		now := s.o.Now()
+		if now.Sub(s.lastTyping) >= 3*time.Second {
+			s.lastTyping = now
 			_, _ = s.o.Connector.SendToConversation(s.bgCtx, s.o.ServiceURL, s.o.ConversationID, &Activity{Type: ActivityTyping})
 		}
 		return
@@ -216,7 +245,7 @@ func splitText(text string, max int) []string {
 }
 
 // Final closes the stream (if any) and delivers the complete answer.
-func (s *Sink) Final(ctx context.Context, r bridge.Reply) error {
+func (s *Sink) Final(ctx context.Context, r domain.Reply) error {
 	s.halt()
 	streamOpen := s.streamID != "" && !s.broken
 
@@ -281,7 +310,7 @@ func (s *Sink) Notice(ctx context.Context, text string) error {
 	return err
 }
 
-func (s *Sink) Prompt(ctx context.Context, p bridge.Prompt) (string, bool, error) {
+func (s *Sink) Prompt(ctx context.Context, p domain.Prompt) (string, bool, error) {
 	c, complete := PromptCard(p, s.o.RequesterOnly)
 	ref, err := s.o.Connector.ReplyToActivity(ctx, s.o.ServiceURL, s.o.ConversationID, s.o.ReplyToID, AdaptiveCardActivity(c))
 	return ref, complete, err

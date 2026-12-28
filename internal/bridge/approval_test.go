@@ -9,36 +9,34 @@ import (
 	"testing"
 	"time"
 
-	"github.com/a2aproject/a2a-go/v2/a2a"
-
-	"github.com/codentient/teams-a2a/internal/agent"
+	"github.com/codentient/teams-a2a/internal/domain"
 	"github.com/codentient/teams-a2a/internal/identity"
-	"github.com/codentient/teams-a2a/internal/store"
+	"github.com/codentient/teams-a2a/internal/store/memory"
 )
 
 type fakeAgent struct {
-	mu       sync.Mutex
-	sent     []*a2a.Message
-	canceled []string
-	events   func(msg *a2a.Message) []a2a.Event
+	mu          sync.Mutex
+	sent        []*domain.Message
+	canceled    []string
+	cancelUsers []identity.User
+	events      func(msg *domain.Message) []domain.Event
 }
 
-func (f *fakeAgent) Card(context.Context) (*a2a.AgentCard, error) { return &a2a.AgentCard{}, nil }
-func (f *fakeAgent) HITL(*a2a.AgentCard) bool                     { return true }
-func (f *fakeAgent) GetTask(context.Context, string) (*a2a.Task, error) {
+func (f *fakeAgent) GetTask(context.Context, identity.User, string) (*domain.Task, error) {
 	return nil, fmt.Errorf("not implemented")
 }
-func (f *fakeAgent) Cancel(_ context.Context, id string) error {
+func (f *fakeAgent) Cancel(_ context.Context, user identity.User, id string) error {
 	f.mu.Lock()
 	f.canceled = append(f.canceled, id)
+	f.cancelUsers = append(f.cancelUsers, user)
 	f.mu.Unlock()
 	return nil
 }
-func (f *fakeAgent) Stream(_ context.Context, m *a2a.Message) iter.Seq2[a2a.Event, error] {
+func (f *fakeAgent) Stream(_ context.Context, _ identity.User, m *domain.Message) iter.Seq2[domain.Event, error] {
 	f.mu.Lock()
 	f.sent = append(f.sent, m)
 	f.mu.Unlock()
-	return func(yield func(a2a.Event, error) bool) {
+	return func(yield func(domain.Event, error) bool) {
 		for _, e := range f.events(m) {
 			if !yield(e, nil) {
 				return
@@ -51,15 +49,15 @@ type fakeSink struct {
 	mu       sync.Mutex
 	complete bool
 	failSend bool
-	prompts  []Prompt
-	finals   []Reply
+	prompts  []domain.Prompt
+	finals   []domain.Reply
 	notices  []string
 	retired  []string
 }
 
 func (s *fakeSink) Progress(string) {}
 func (s *fakeSink) Partial(string)  {}
-func (s *fakeSink) Final(_ context.Context, r Reply) error {
+func (s *fakeSink) Final(_ context.Context, r domain.Reply) error {
 	s.mu.Lock()
 	s.finals = append(s.finals, r)
 	s.mu.Unlock()
@@ -71,7 +69,7 @@ func (s *fakeSink) Notice(_ context.Context, t string) error {
 	s.mu.Unlock()
 	return nil
 }
-func (s *fakeSink) Prompt(_ context.Context, p Prompt) (string, bool, error) {
+func (s *fakeSink) Prompt(_ context.Context, p domain.Prompt) (string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.prompts = append(s.prompts, p)
@@ -95,16 +93,11 @@ func (s *fakeSink) lastNotice() string {
 	return s.notices[len(s.notices)-1]
 }
 
-func approvalPause(tools ...map[string]any) []a2a.Event {
-	status := a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("approval needed"))
-	status.Extensions = []string{agent.HITLExtensionURI}
-	ts := make([]any, len(tools))
-	for i, t := range tools {
-		ts[i] = t
-	}
-	status.Metadata = map[string]any{agent.HITLExtensionURI: map[string]any{"type": "tool_approval_request", "tools": ts}}
-	return []a2a.Event{&a2a.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1",
-		Status: a2a.TaskStatus{State: a2a.TaskStateInputRequired, Message: status}}}
+func approvalPause(tools ...domain.HITLTool) []domain.Event {
+	status := domain.NewMessage(domain.MessageRoleAgent, domain.NewTextPart("approval needed"))
+	status.HITL = &domain.HITL{Type: domain.HITLToolApprovalRequest, Tools: tools}
+	return []domain.Event{&domain.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1",
+		Status: domain.TaskStatus{State: domain.TaskStateInputRequired, Message: status}}}
 }
 
 // pausedBridge runs one turn that ends in a tool approval request and returns the pieces.
@@ -112,20 +105,21 @@ func pausedBridge(t *testing.T, sink *fakeSink, opts ...func(*Options)) (*Bridge
 	t.Helper()
 	ag := &fakeAgent{}
 	first := true
-	ag.events = func(*a2a.Message) []a2a.Event {
+	ag.events = func(*domain.Message) []domain.Event {
 		if first {
 			first = false
-			return approvalPause(map[string]any{"id": "call-1", "name": "delete_namespace", "args": map[string]any{"name": "prod"}})
+			return approvalPause(domain.HITLTool{ID: "call-1", Name: "delete_namespace", Args: map[string]any{"name": "prod"}})
 		}
-		return []a2a.Event{a2a.NewMessage(a2a.MessageRoleAgent, a2a.NewTextPart("done"))}
+		return []domain.Event{domain.NewMessage(domain.MessageRoleAgent, domain.NewTextPart("done"))}
 	}
-	o := Options{Store: store.NewMemory(time.Hour, 100), Agent: ag, TurnTimeout: time.Minute, ApprovalPolicy: "requester"}
+	st := memory.NewMemory(time.Hour, 100)
+	o := Options{Sessions: st, Locks: st, Agent: ag, TurnTimeout: time.Minute, ApprovalPolicy: "requester"}
 	for _, f := range opts {
 		f(&o)
 	}
 	b := New(o)
 	alice := identity.User{ID: "alice", Name: "Alice"}
-	if err := b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Text: "clean up"}, sink); err != nil {
+	if err := b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Text: "clean up"}, sink); err != nil {
 		t.Fatal(err)
 	}
 	if len(sink.prompts) != 1 {
@@ -138,17 +132,28 @@ func submission(nonce, action string) map[string]any {
 	return map[string]any{SubmitKey: map[string]any{"nonce": nonce, "owner": "alice", "action": action}}
 }
 
-func hitlResponse(t *testing.T, m *a2a.Message) string {
+func hitlResponse(t *testing.T, m *domain.Message) string {
 	t.Helper()
-	return fmt.Sprint(m.Metadata[agent.HITLExtensionURI])
+	if m.HITL == nil {
+		return ""
+	}
+	var out strings.Builder
+	for _, approval := range m.HITL.Approvals {
+		fmt.Fprintf(&out, "approved:%t ", approval.Approved)
+		out.WriteString(approval.RejectionReason)
+	}
+	return out.String()
 }
 
 func TestApprovalAllowedWhenRequestShownInFull(t *testing.T) {
 	sink := &fakeSink{complete: true}
 	b, ag, alice := pausedBridge(t, sink)
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
 	if len(ag.sent) != 2 || !strings.Contains(hitlResponse(t, ag.sent[1]), "approved:true") {
 		t.Fatalf("expected the approval to reach the agent, sent=%d", len(ag.sent))
+	}
+	if ag.sent[1].HITL.Type != domain.HITLToolApprovalResponse {
+		t.Fatalf("expected a decoded approval response, got %+v", ag.sent[1].HITL)
 	}
 }
 
@@ -164,8 +169,8 @@ func TestIncompleteRequestCannotBeApproved(t *testing.T) {
 			b, ag, alice := pausedBridge(t, tc.sink)
 			nonce := tc.sink.prompts[0].Nonce
 
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Text: "approve"}, tc.sink)
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(nonce, "approve")}, tc.sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Text: "approve"}, tc.sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(nonce, "approve")}, tc.sink)
 			if len(ag.sent) != 1 {
 				t.Fatalf("approval of an incomplete request reached the agent")
 			}
@@ -173,10 +178,33 @@ func TestIncompleteRequestCannotBeApproved(t *testing.T) {
 				t.Fatalf("unexpected notice %q", tc.sink.lastNotice())
 			}
 
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(nonce, "reject")}, tc.sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(nonce, "reject")}, tc.sink)
 			if len(ag.sent) != 2 || !strings.Contains(hitlResponse(t, ag.sent[1]), "approved:false") {
 				t.Fatalf("expected the rejection to reach the agent")
 			}
 		})
+	}
+}
+
+func TestNestedPauseUsesSubagentTools(t *testing.T) {
+	sink := &fakeSink{complete: true}
+	ag := &fakeAgent{}
+	ag.events = func(*domain.Message) []domain.Event {
+		status := domain.NewMessage(domain.MessageRoleAgent, domain.NewTextPart("approve child"))
+		status.HITL = &domain.HITL{
+			Type:   domain.HITLToolApprovalRequest,
+			Tools:  []domain.HITLTool{{ID: "outer", Name: "outer"}},
+			Nested: &domain.HITLNested{SubagentName: "child", Tools: []domain.HITLTool{{ID: "inner", Name: "rm"}}},
+		}
+		return []domain.Event{&domain.TaskStatusUpdateEvent{TaskID: "t1", ContextID: "c1",
+			Status: domain.TaskStatus{State: domain.TaskStateInputRequired, Message: status}}}
+	}
+	st := memory.NewMemory(time.Hour, 100)
+	b := New(Options{Sessions: st, Locks: st, Agent: ag, TurnTimeout: time.Minute, ApprovalPolicy: "requester"})
+	if err := b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: identity.User{ID: "alice"}, Text: "go"}, sink); err != nil {
+		t.Fatal(err)
+	}
+	if len(sink.prompts) != 1 || len(sink.prompts[0].Tools) != 1 || sink.prompts[0].Tools[0].Name != "rm" {
+		t.Fatalf("nested pause must offer the subagent tools, got %+v", sink.prompts)
 	}
 }

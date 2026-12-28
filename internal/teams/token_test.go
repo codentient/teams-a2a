@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/codentient/teams-a2a/internal/config"
+	"github.com/codentient/teams-a2a/internal/secret"
 )
 
 func TestClientSecretFileRotatesWithoutRestart(t *testing.T) {
@@ -35,9 +35,11 @@ func TestClientSecretFileRotatesWithoutRestart(t *testing.T) {
 		}
 	}
 	write("first")
-	bot := config.Bot{AppID: "app-1", TenantID: "tenant-1", Auth: config.BotAuth{
-		Type: "clientSecret", ClientSecret: &config.SecretRef{File: file}}}
-	ts, err := NewTokenSource(config.Teams{LoginAuthority: idp.URL, ConnectorScope: "s"}, bot, idp.Client())
+	options := TokenOptions{
+		LoginAuthority: idp.URL, ConnectorScope: "s", AppID: "app-1", TenantID: "tenant-1", AuthType: "clientSecret",
+		ClientSecret: &secret.Reference{File: file},
+	}
+	ts, err := NewTokenSource(options, secret.EnvironmentResolver{}, idp.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -55,9 +57,11 @@ func TestClientSecretFileRotatesWithoutRestart(t *testing.T) {
 }
 
 func TestMissingClientSecretFailsFast(t *testing.T) {
-	bot := config.Bot{AppID: "app-1", TenantID: "tenant-1", Auth: config.BotAuth{
-		Type: "clientSecret", ClientSecret: &config.SecretRef{Env: "TEAMS_A2A_UNSET_SECRET"}}}
-	_, err := NewTokenSource(config.Teams{LoginAuthority: "https://login.example"}, bot, http.DefaultClient)
+	options := TokenOptions{
+		LoginAuthority: "https://login.example", AppID: "app-1", TenantID: "tenant-1", AuthType: "clientSecret",
+		ClientSecret: &secret.Reference{Env: "TEAMS_A2A_UNSET_SECRET"},
+	}
+	_, err := NewTokenSource(options, secret.EnvironmentResolver{}, http.DefaultClient)
 	if err == nil || !strings.Contains(err.Error(), "TEAMS_A2A_UNSET_SECRET") {
 		t.Fatalf("want error naming the missing env var, got %v", err)
 	}

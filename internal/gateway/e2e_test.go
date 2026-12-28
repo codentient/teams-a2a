@@ -20,12 +20,11 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/redis/go-redis/v9"
 
+	"github.com/codentient/teams-a2a/internal/app"
 	"github.com/codentient/teams-a2a/internal/bridge"
 	"github.com/codentient/teams-a2a/internal/config"
 	"github.com/codentient/teams-a2a/internal/gateway"
-	"github.com/codentient/teams-a2a/internal/store"
 	"github.com/codentient/teams-a2a/internal/testagent"
 	"github.com/codentient/teams-a2a/internal/testbot"
 )
@@ -94,7 +93,7 @@ func newEnv(t *testing.T, o opts) *env {
 		agentCfg = fmt.Sprintf(`
       cardURL: %s/agents/kagent/demo/.well-known/agent-card.json
       auth: {type: bearer, token: {env: TEST_AGENT_TOKEN}}
-      identityHeaders: {X-User-Id: aadObjectId}`, ts.URL)
+      identityHeaders: {X-User-Id: aadObjectId, X-Teams-User-Id: teamsUserId}`, ts.URL)
 	}
 	yamlCfg := fmt.Sprintf(`
 teams:
@@ -118,16 +117,16 @@ routes:
 	}
 	if o.mutate != nil {
 		o.mutate(cfg)
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("config: %v", err)
-		}
 	}
-	var st store.Store = store.NewMemory(time.Hour, 1000)
 	if o.redis {
 		mr := miniredis.RunT(t)
-		st = store.NewRedisFromClient(redis.NewClient(&redis.Options{Addr: mr.Addr()}), "test:", time.Hour)
+		cfg.Store.Type = "redis"
+		cfg.Store.Redis.Address = mr.Addr()
+		cfg.Store.Redis.KeyPrefix = "test:"
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("config: %v", err)
+	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if o.logger != nil {
 		log = o.logger
@@ -135,10 +134,12 @@ routes:
 	if os.Getenv("GATEWAY_TEST_LOGS") != "" {
 		log = slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	}
-	srv, err := gateway.New(cfg, gateway.Deps{Store: st, Logger: log, HTTPClient: http.DefaultClient})
+	application, err := app.New(cfg, app.Options{Logger: log, HTTPClient: http.DefaultClient})
 	if err != nil {
-		t.Fatalf("gateway: %v", err)
+		t.Fatalf("gateway composition: %v", err)
 	}
+	t.Cleanup(func() { _ = application.Close() })
+	srv := application.Server
 	if err := srv.Warmup(context.Background()); err != nil {
 		t.Fatalf("warmup: %v", err)
 	}
@@ -272,6 +273,9 @@ func TestStreamingReplyInPersonalChat(t *testing.T) {
 	}
 	if h.Get("X-User-Id") != alice {
 		t.Errorf("X-User-Id = %q, want %s", h.Get("X-User-Id"), alice)
+	}
+	if h.Get("X-Teams-User-Id") != "29:"+alice {
+		t.Errorf("X-Teams-User-Id = %q, want %q", h.Get("X-Teams-User-Id"), "29:"+alice)
 	}
 	if !strings.Contains(h.Get("A2A-Extensions"), testagent.HITLURI) {
 		t.Errorf("HITL extension not requested although the card declares it: %q", h.Get("A2A-Extensions"))

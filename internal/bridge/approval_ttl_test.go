@@ -6,6 +6,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 // Security review M1: typed words never approve a tool call (only the card, whose nonce a
@@ -16,7 +18,7 @@ func TestTypedWordsNeverApproveAToolCall(t *testing.T) {
 		t.Run(word, func(t *testing.T) {
 			sink := &fakeSink{complete: true}
 			b, ag, alice := pausedBridge(t, sink)
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Text: word}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Text: word}, sink)
 			if len(ag.sent) != 1 {
 				t.Fatalf("typing %q sent an answer to the agent", word)
 			}
@@ -24,7 +26,7 @@ func TestTypedWordsNeverApproveAToolCall(t *testing.T) {
 				t.Errorf("the user should be pointed to the card: %q", sink.lastNotice())
 			}
 			// The card still approves.
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
 			if len(ag.sent) != 2 || !strings.Contains(hitlResponse(t, ag.sent[1]), "approved:true") {
 				t.Fatal("the card's Approve button must still approve")
 			}
@@ -35,7 +37,7 @@ func TestTypedWordsNeverApproveAToolCall(t *testing.T) {
 func TestTypedRejectStillRejects(t *testing.T) {
 	sink := &fakeSink{complete: true}
 	b, ag, alice := pausedBridge(t, sink)
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Text: "reject"}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Text: "reject"}, sink)
 	if len(ag.sent) != 2 || !strings.Contains(hitlResponse(t, ag.sent[1]), "approved:false") {
 		t.Fatal("typing reject must reject")
 	}
@@ -56,9 +58,9 @@ func TestExpiredApprovalIsRejectedNotApproved(t *testing.T) {
 			sink := &fakeSink{complete: true}
 			b, ag, alice := pausedBridge(t, sink, func(o *Options) { o.ApprovalTTL = 30 * time.Minute; o.Now = clk.Now })
 			clk.add(31 * time.Minute)
-			turn := Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}
+			turn := domain.Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}
 			if answer == "typed text" {
-				turn = Turn{SessionKey: "s", User: alice, Text: "is it done?"}
+				turn = domain.Turn{SessionKey: "s", User: alice, Text: "is it done?"}
 			}
 			_ = b.Handle(context.Background(), turn, sink)
 			if len(ag.sent) != 2 {
@@ -75,7 +77,7 @@ func TestExpiredApprovalIsRejectedNotApproved(t *testing.T) {
 				t.Errorf("the card should be retired as expired: %q", sink.retired)
 			}
 			// The old card cannot approve afterwards.
-			_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
+			_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
 			for _, m := range ag.sent[2:] {
 				if strings.Contains(hitlResponse(t, m), "approved:true") {
 					t.Fatal("an expired card approved a tool call")
@@ -90,7 +92,7 @@ func TestApprovalWithinTTLStillWorks(t *testing.T) {
 	sink := &fakeSink{complete: true}
 	b, ag, alice := pausedBridge(t, sink, func(o *Options) { o.ApprovalTTL = 30 * time.Minute; o.Now = clk.Now })
 	clk.add(29 * time.Minute)
-	_ = b.Handle(context.Background(), Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
+	_ = b.Handle(context.Background(), domain.Turn{SessionKey: "s", User: alice, Submission: submission(sink.prompts[0].Nonce, "approve")}, sink)
 	if len(ag.sent) != 2 || !strings.Contains(hitlResponse(t, ag.sent[1]), "approved:true") {
 		t.Fatal("an approval within the TTL must work")
 	}
