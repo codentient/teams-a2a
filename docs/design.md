@@ -68,8 +68,8 @@
      and the next message continues the task.
    - `FAILED` / `REJECTED` / `CANCELED`: explained to the user.
    - Timeout: the gateway cancels the task.
-  - If the stream drops after the task id is known, the gateway polls `GetTask`. kagent persists
-    tasks, so the answer is not lost.
+   - If the stream drops after the task id is known, the gateway polls `GetTask`. kagent persists
+     tasks, so the answer is not lost.
 
 ### Input forms: negotiation and rendering
 
