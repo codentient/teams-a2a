@@ -22,6 +22,7 @@ type Options struct {
 	Headers                    map[string]string
 	IdentityHeaders            map[string]string
 	HITL                       string
+	InputForms                 bool
 	ServiceCredentials         bool
 	Now                        func() time.Time
 }

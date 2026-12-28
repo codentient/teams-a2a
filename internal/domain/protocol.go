@@ -123,6 +123,12 @@ type Message struct {
 	TaskID         TaskID
 	// HITL is the decoded extension payload, when present. Adapters own its wire codec.
 	HITL *HITL
+	// InputForm fields are populated only after the adapter negotiated input forms
+	// for this turn. They are not serialized into A2A wire messages.
+	InputForm           *InputFormRequest
+	InputFormAnswer     *InputFormAnswer
+	InputFormNegotiated bool
+	InputFormInvalid    bool
 }
 
 func (m *Message) TaskInfo() TaskInfo { return TaskInfo{TaskID: m.TaskID, ContextID: m.ContextID} }
@@ -238,9 +244,10 @@ type Event interface {
 }
 
 type AgentCard struct {
-	Name      string
-	Streaming bool
-	HITL      bool
+	Name       string
+	Streaming  bool
+	HITL       bool
+	InputForms bool
 }
 
 type HITL struct {

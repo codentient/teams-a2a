@@ -189,6 +189,9 @@ type Agent struct {
 	ForwardMetadata *bool `json:"forwardMetadata,omitempty"`
 	// Cards controls agent-supplied Adaptive Cards. They are not shown unless enabled.
 	Cards Cards `json:"cards"`
+	// InputForms enables the versioned agent input-form extension. It remains
+	// disabled unless both the route and current chat opt in.
+	InputForms bool `json:"inputForms"`
 }
 
 // Cards controls agent-supplied Adaptive Cards. Agent output is untrusted: cards are dropped

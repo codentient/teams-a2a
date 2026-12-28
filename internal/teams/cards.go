@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/codentient/teams-a2a/internal/domain"
 )
@@ -56,6 +57,92 @@ func submit(title, style, nonce, owner, action string) map[string]any {
 		a["style"] = style
 	}
 	return a
+}
+
+// Adaptive Card text is Markdown. Escape the small set of constructs that could
+// turn an agent-supplied label into formatting, a link, or markup.
+var formTextEscaper = strings.NewReplacer(
+	"&", "&amp;",
+	"<", "&lt;",
+	">", "&gt;",
+	"\\", "\\\\",
+	"`", "\\`",
+	"*", "\\*",
+	"_", "\\_",
+	"[", "\\[",
+	"]", "\\]",
+)
+
+func escapeFormText(text string) string {
+	return formTextEscaper.Replace(text)
+}
+
+// fullFormCard renders only gateway-generated input IDs and choice values. Agent
+// labels are display text; none of the request's IDs or metadata enter action data.
+func fullFormCard(form *domain.PendingForm) card {
+	req := form.Request
+	maxTextBytes := form.MaxTextBytes
+	if maxTextBytes == 0 {
+		maxTextBytes = domain.MaxInputFormTextBytes
+	}
+	body := []any{textBlock(escapeFormText(req.Title), heading)}
+	for i, field := range req.Fields {
+		body = append(body, textBlock(escapeFormText(field.Label), bold))
+		id := domain.FormFieldKey(i)
+		if field.Type == domain.InputControlSingleChoice {
+			choices := make([]any, len(field.Choices))
+			for j, choice := range field.Choices {
+				choices[j] = map[string]any{
+					"title": escapeFormText(choice.Label),
+					"value": domain.FormChoiceKey(j),
+				}
+			}
+			body = append(body, map[string]any{
+				"type": "Input.ChoiceSet", "id": id, "style": "expanded",
+				"isMultiSelect": false, "choices": choices, "isRequired": true,
+				"errorMessage": "Please choose an answer",
+			})
+			continue
+		}
+		body = append(body, map[string]any{
+			"type": "Input.Text", "id": id, "isMultiline": true,
+			"maxLength": maxTextBytes, "isRequired": true,
+			"errorMessage": "Please answer this question",
+		})
+	}
+	action := map[string]any{
+		"type":  "Action.Submit",
+		"title": "Submit",
+		"data": map[string]any{submitKey: map[string]any{
+			"form": domain.InputFormVersion, "token": form.Token, "action": "answer",
+		}},
+	}
+	return newCard(body, []any{action})
+}
+
+// formActivity serializes both representations before delivery. The activity has
+// additional envelope overhead, so checking only the card can admit an oversized message.
+func formActivity(form *domain.PendingForm) (*Activity, error) {
+	if form == nil {
+		return nil, fmt.Errorf("input form is required")
+	}
+	if form.MaxTextBytes < 0 || form.MaxTextBytes > domain.MaxInputFormTextBytes {
+		return nil, fmt.Errorf("input form text limit is invalid")
+	}
+	c := fullFormCard(form)
+	activity := AdaptiveCardActivity(c)
+	cardJSON, err := json.Marshal(c)
+	if err != nil {
+		return nil, fmt.Errorf("encode input form card: %w", err)
+	}
+	activityJSON, err := json.Marshal(activity)
+	if err != nil {
+		return nil, fmt.Errorf("encode input form activity: %w", err)
+	}
+	if len(cardJSON) > maxCardBytes || len(activityJSON) > maxCardBytes {
+		return nil, fmt.Errorf("input form exceeds Teams card size limit")
+	}
+	return activity, nil
 }
 
 // PromptCard renders a human-in-the-loop request. complete reports whether the card shows

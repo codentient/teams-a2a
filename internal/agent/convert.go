@@ -154,6 +154,12 @@ func messageToA2A(message *domain.Message) (*a2a.Message, error) {
 			out.Extensions = append(out.Extensions, HITLExtensionURI)
 		}
 	}
+	// Without a qualified offer the base converter must not pass through a
+	// caller-supplied input-form envelope. Stream applies the qualified offer
+	// after it has made the cached-card negotiation decision.
+	if err := applyInputFormsOutbound(out, message, nil); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 

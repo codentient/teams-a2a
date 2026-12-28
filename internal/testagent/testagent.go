@@ -17,6 +17,8 @@ import (
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
 	"github.com/a2aproject/a2a-go/v2/a2asrv"
+
+	"github.com/codentient/teams-a2a/internal/domain"
 )
 
 const HITLURI = "https://kagent.dev/extensions/hitl/v1"
@@ -67,8 +69,11 @@ func (a *Agent) build(baseURL, prefix string) http.Handler {
 		DefaultInputModes:  []string{"text"},
 		DefaultOutputModes: []string{"text"},
 		Capabilities: a2a.AgentCapabilities{
-			Streaming:  true,
-			Extensions: []a2a.AgentExtension{{URI: HITLURI, Description: "Human in the loop"}},
+			Streaming: true,
+			Extensions: []a2a.AgentExtension{
+				{URI: HITLURI, Description: "Human in the loop"},
+				{URI: domain.InputFormsExtensionURI, Description: "Structured input forms"},
+			},
 		},
 	}
 	rpc := a2asrv.NewJSONRPCHandler(a2asrv.NewHandler(a2asrv.AgentExecutorFunc(a.execute)))
@@ -98,6 +103,14 @@ func hitlPayload(m *a2a.Message) map[string]any {
 		return nil
 	}
 	p, _ := m.Metadata[HITLURI].(map[string]any)
+	return p
+}
+
+func formPayload(m *a2a.Message) map[string]any {
+	if !slices.Contains(m.Extensions, domain.InputFormsExtensionURI) {
+		return nil
+	}
+	p, _ := m.Metadata[domain.InputFormsExtensionURI].(map[string]any)
 	return p
 }
 
@@ -153,6 +166,14 @@ func (a *Agent) execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter.Se
 			}
 			yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateInputRequired, msg), nil)
 		}
+		formPause := func(request map[string]any) {
+			msg := a2a.NewMessageForTask(a2a.MessageRoleAgent, ec, a2a.NewTextPart("Please complete the requested form."))
+			if ext, ok := a2asrv.ExtensionsFrom(ctx); ok && slices.Contains(ext.RequestedURIs(), domain.InputFormsExtensionURI) {
+				msg.Extensions = []string{domain.InputFormsExtensionURI}
+				msg.Metadata = map[string]any{domain.InputFormsExtensionURI: map[string]any{"request": request}}
+			}
+			yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateInputRequired, msg), nil)
+		}
 		done := func() { yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateCompleted, nil), nil) }
 
 		if p := hitlPayload(ec.Message); p != nil {
@@ -187,8 +208,37 @@ func (a *Agent) execute(ctx context.Context, ec *a2asrv.ExecutorContext) iter.Se
 			return
 		}
 
+		if p := formPayload(ec.Message); p != nil {
+			if answer, ok := p["answer"].(map[string]any); ok {
+				b, _ := json.Marshal(answer)
+				if emit("Form answered ", string(b)) {
+					done()
+				}
+				return
+			}
+		}
+
 		in := text(ec.Message)
 		switch {
+		case strings.Contains(in, "form request malformed"):
+			formPause(map[string]any{"id": "bad id", "title": "Bad form", "fields": []any{}})
+		case strings.Contains(in, "choice form"):
+			formPause(map[string]any{
+				"id": "choice-request", "title": "Choose one",
+				"fields": []any{map[string]any{"id": "environment", "label": "Environment", "type": "singleChoice", "choices": []any{
+					map[string]any{"id": "staging", "label": "Staging"}, map[string]any{"id": "production", "label": "Production"},
+				}}},
+			})
+		case strings.Contains(in, "form request"):
+			formPause(map[string]any{
+				"id": "full-request", "title": "Deployment details",
+				"fields": []any{
+					map[string]any{"id": "name", "label": "Name", "type": "text"},
+					map[string]any{"id": "environment", "label": "Environment", "type": "singleChoice", "choices": []any{
+						map[string]any{"id": "staging", "label": "Staging"}, map[string]any{"id": "production", "label": "Production"},
+					}},
+				},
+			})
 		case strings.Contains(in, "delete"):
 			wm := a2a.NewMessageForTask(a2a.MessageRoleAgent, ec, toolCallPart("k8s_delete_resource"))
 			if !yield(a2a.NewStatusUpdateEvent(ec, a2a.TaskStateWorking, wm), nil) {

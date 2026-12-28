@@ -31,7 +31,13 @@ func (b *Bridge) buildMessage(ctx context.Context, t domain.Turn, sess *domain.S
 	if p != nil && p.Kind == domain.PendingToolApproval && b.o.Now().Sub(p.CreatedAt) > b.o.ApprovalTTL {
 		return b.expireApproval(ctx, t, sess, sink)
 	}
+	if t.FormSubmission != nil {
+		return b.fromFormSubmission(ctx, t, sess, sink)
+	}
 	if t.Submission != nil {
+		if p != nil && p.Kind == domain.PendingFormInput {
+			return nil, nil, sink.Notice(ctx, "That action doesn't match the active input form.")
+		}
 		return b.fromSubmission(ctx, t, sess, sink)
 	}
 	if p == nil {
@@ -55,6 +61,17 @@ func (b *Bridge) buildMessage(ctx context.Context, t domain.Turn, sess *domain.S
 			return nil, nil, sink.Notice(ctx, incompleteNotice)
 		}
 		return nil, nil, sink.Notice(ctx, "The agent is waiting for your approval. Use the **Approve** button on the card, or reply **reject**.")
+	case domain.PendingFormInput:
+		if p.Form == nil {
+			return nil, nil, sink.Notice(ctx, "That input form is no longer active.")
+		}
+		if !b.o.Now().Before(p.Form.ExpiresAt) {
+			return nil, nil, sink.Notice(ctx, "That input form has expired. Use **/new** to start a new conversation.")
+		}
+		if p.Form.Collection == domain.InputCollectionText {
+			return b.fromFormText(ctx, t, sess, sink)
+		}
+		return nil, nil, sink.Notice(ctx, "Please use the input form above to answer. Ordinary text will not continue this task.")
 	case domain.PendingAskUser:
 		if len(p.Questions) != 1 || p.Questions[0].Multiple {
 			return nil, nil, sink.Notice(ctx, "Please answer the agent's questions on the card above.")

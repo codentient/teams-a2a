@@ -38,8 +38,12 @@ type SinkOptions struct {
 	AILabel       bool
 	RequesterOnly bool
 	// Cards decides which agent-supplied Adaptive Cards are shown, and how they are sanitised.
-	Cards  CardPolicy
-	Logger *slog.Logger
+	Cards CardPolicy
+	// InputForms advertises the native input-form controls supported by this chat.
+	InputForms bool
+	// InputProfile optionally overrides the profile for tests or a current-chat capability.
+	InputProfile *domain.InputOffer
+	Logger       *slog.Logger
 }
 
 // Sink implements domain.Sink for Teams. Progress and Partial calls are coalesced and sent
@@ -86,6 +90,18 @@ func NewSink(ctx context.Context, o SinkOptions) *Sink {
 }
 
 var _ domain.Sink = (*Sink)(nil)
+
+// InputProfile returns the input capabilities advertised for this Teams chat.
+// The returned profile is a copy so callers cannot change the sink's configuration.
+func (s *Sink) InputProfile() *domain.InputOffer {
+	if !s.o.InputForms {
+		return nil
+	}
+	if s.o.InputProfile != nil {
+		return s.o.InputProfile.Clone()
+	}
+	return domain.NewInputOffer(true, true)
+}
 
 func (s *Sink) kick() {
 	if !s.started {
@@ -314,6 +330,17 @@ func (s *Sink) Prompt(ctx context.Context, p domain.Prompt) (string, bool, error
 	c, complete := PromptCard(p, s.o.RequesterOnly)
 	ref, err := s.o.Connector.ReplyToActivity(ctx, s.o.ServiceURL, s.o.ConversationID, s.o.ReplyToID, AdaptiveCardActivity(c))
 	return ref, complete, err
+}
+
+// FormPrompt renders the complete gateway-owned form. Unlike the HITL prompt,
+// an oversized form is rejected rather than replaced with an actionable partial card.
+func (s *Sink) FormPrompt(ctx context.Context, form *domain.PendingForm) (ref string, complete bool, err error) {
+	act, err := formActivity(form)
+	if err != nil {
+		return "", false, err
+	}
+	ref, err = s.o.Connector.ReplyToActivity(ctx, s.o.ServiceURL, s.o.ConversationID, s.o.ReplyToID, act)
+	return ref, true, err
 }
 
 func (s *Sink) Retire(ctx context.Context, ref, summary string) error {

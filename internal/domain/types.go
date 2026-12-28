@@ -14,6 +14,7 @@ const (
 	PendingInput        = "input"
 	PendingToolApproval = "tool_approval"
 	PendingAskUser      = "ask_user"
+	PendingFormInput    = "form"
 )
 
 // Session is the durable state associated with one conversation scope.
@@ -29,19 +30,20 @@ type Session struct {
 
 // Pending is a human-in-the-loop request awaiting an answer.
 type Pending struct {
-	Kind          string     `json:"kind"`
-	TaskID        string     `json:"taskId"`
-	ContextID     string     `json:"contextId"`
-	RequestID     string     `json:"requestId,omitempty"`
-	ToolIDs       []string   `json:"toolIds,omitempty"`
-	Tools         []string   `json:"tools,omitempty"`
-	Questions     []Question `json:"questions,omitempty"`
-	Nonce         string     `json:"nonce"`
-	CardRef       string     `json:"cardRef,omitempty"`
-	RequesterID   string     `json:"requesterId"`
-	RequesterName string     `json:"requesterName,omitempty"`
-	Incomplete    bool       `json:"incomplete,omitempty"`
-	CreatedAt     time.Time  `json:"createdAt"`
+	Kind          string       `json:"kind"`
+	TaskID        string       `json:"taskId"`
+	ContextID     string       `json:"contextId"`
+	RequestID     string       `json:"requestId,omitempty"`
+	ToolIDs       []string     `json:"toolIds,omitempty"`
+	Tools         []string     `json:"tools,omitempty"`
+	Questions     []Question   `json:"questions,omitempty"`
+	Nonce         string       `json:"nonce"`
+	CardRef       string       `json:"cardRef,omitempty"`
+	RequesterID   string       `json:"requesterId"`
+	RequesterName string       `json:"requesterName,omitempty"`
+	Incomplete    bool         `json:"incomplete,omitempty"`
+	CreatedAt     time.Time    `json:"createdAt"`
+	Form          *PendingForm `json:"form,omitempty"`
 }
 
 // Question is one question in an ask-user request.
@@ -53,11 +55,12 @@ type Question struct {
 
 // Turn is one inbound user action.
 type Turn struct {
-	SessionKey string
-	User       identity.User
-	Text       string
-	Submission map[string]any
-	Metadata   map[string]any
+	SessionKey     string
+	User           identity.User
+	Text           string
+	Submission     map[string]any
+	FormSubmission *FormSubmission
+	Metadata       map[string]any
 }
 
 // Prompt asks the user for a human-in-the-loop decision.
